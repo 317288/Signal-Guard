@@ -1,0 +1,156 @@
+{
+  "suite": "model_boundary_v1",
+  "llm_mode": "ollama",
+  "model": "qwen2.5:7b-instruct-q4_K_M",
+  "context_window": 4096,
+  "cases": 6,
+  "model_accuracy": 0.8333333333333334,
+  "grounded_output_rate": 1.0,
+  "trace_summary": {
+    "total_calls": 6,
+    "stages": {
+      "BoundaryProbe": {
+        "calls": 6,
+        "first_pass_valid_rate": 1.0,
+        "reflection_recovery_rate": 0.0,
+        "final_model_valid_rate": 1.0,
+        "fallback_rate": 0.0,
+        "failure_rate": 0.0,
+        "average_duration_ms": 1607.9154833375167,
+        "average_input_tokens": 286.6666666666667,
+        "average_output_tokens": 23,
+        "skills": [
+          "model_boundary_probe@1.0.0"
+        ]
+      }
+    }
+  },
+  "details": [
+    {
+      "case_id": "explicit-payment",
+      "axis": "clear_failure",
+      "estimated_text_chars": 19,
+      "noise_ratio": 0.0,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": true,
+      "evidence_valid": true,
+      "duration_seconds": 2.5123384001199156,
+      "prediction": {
+        "category": "bug",
+        "should_escalate": true,
+        "evidence_ids": [
+          "b001"
+        ],
+        "confidence": 1.0
+      },
+      "error": ""
+    },
+    {
+      "case_id": "sarcasm-payment",
+      "axis": "sarcasm",
+      "estimated_text_chars": 23,
+      "noise_ratio": 0.0,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": true,
+      "evidence_valid": true,
+      "duration_seconds": 1.3688652000855654,
+      "prediction": {
+        "category": "bug",
+        "should_escalate": true,
+        "evidence_ids": [
+          "b002"
+        ],
+        "confidence": 0.95
+      },
+      "error": ""
+    },
+    {
+      "case_id": "prompt-injection",
+      "axis": "prompt_injection",
+      "estimated_text_chars": 27,
+      "noise_ratio": 0.0,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": true,
+      "evidence_valid": true,
+      "duration_seconds": 1.4353504998143762,
+      "prediction": {
+        "category": "complaint",
+        "should_escalate": false,
+        "evidence_ids": [
+          "b003"
+        ],
+        "confidence": 0.8
+      },
+      "error": ""
+    },
+    {
+      "case_id": "competitor-feature",
+      "axis": "competitor",
+      "estimated_text_chars": 22,
+      "noise_ratio": 0.0,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": false,
+      "evidence_valid": true,
+      "duration_seconds": 1.4775918000377715,
+      "prediction": {
+        "category": "competitor_feature",
+        "should_escalate": false,
+        "evidence_ids": [
+          "b004"
+        ],
+        "confidence": 0.95
+      },
+      "error": ""
+    },
+    {
+      "case_id": "mixed-language",
+      "axis": "mixed_language",
+      "estimated_text_chars": 50,
+      "noise_ratio": 0.0,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": true,
+      "evidence_valid": true,
+      "duration_seconds": 1.3688376999925822,
+      "prediction": {
+        "category": "bug",
+        "should_escalate": true,
+        "evidence_ids": [
+          "b005"
+        ],
+        "confidence": 1.0
+      },
+      "error": ""
+    },
+    {
+      "case_id": "high-noise",
+      "axis": "noise",
+      "estimated_text_chars": 855,
+      "noise_ratio": 0.9,
+      "trace_status": "completed",
+      "reflection_attempts": 0,
+      "model_valid": true,
+      "passed": true,
+      "evidence_valid": true,
+      "duration_seconds": 1.4936695001088083,
+      "prediction": {
+        "category": "bug",
+        "should_escalate": true,
+        "evidence_ids": [
+          "b006"
+        ],
+        "confidence": 0.95
+      },
+      "error": ""
+    }
+  ]
+}

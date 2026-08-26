@@ -1,0 +1,472 @@
+"""Typed contracts shared by every SignalGuard pipeline stage."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class SourceType(str, Enum):
+    APP_STORE = "app_store"
+    SUPPORT = "support"
+    SOCIAL = "social"
+    ANNOUNCEMENT = "announcement"
+    RSS = "rss"
+    PASTED = "pasted"
+    OTHER = "other"
+
+
+class Severity(str, Enum):
+    P0 = "P0"
+    P1 = "P1"
+    P2 = "P2"
+    P3 = "P3"
+
+
+class AgentName(str, Enum):
+    SYSTEM = "system"
+    TRIAGE = "triage"
+    EVIDENCE = "evidence"
+    DECISION = "decision"
+    OUTPUT = "output"
+
+
+class MessageType(str, Enum):
+    TRIAGE_REQUEST = "triage_request"
+    TRIAGE_RESULT = "triage_result"
+    EVIDENCE_REQUEST = "evidence_request"
+    EVIDENCE_RESULT = "evidence_result"
+    DECISION_REQUEST = "decision_request"
+    DECISION_RESULT = "decision_result"
+    DECISION_FAILURE = "decision_failure"
+    ERROR = "error"
+
+
+class RunState(str, Enum):
+    CREATED = "created"
+    INGESTED = "ingested"
+    CHUNKED = "chunked"
+    TRIAGING = "triaging"
+    EVIDENCE_SEARCHING = "evidence_searching"
+    DECIDING = "deciding"
+    GUARDING = "guarding"
+    DISPATCHING = "dispatching"
+    WAITING_REVIEW = "waiting_review"
+    COMPLETED = "completed"
+    RETRY_WAIT = "retry_wait"
+    FAILED = "failed"
+
+
+class IncidentState(str, Enum):
+    DISCOVERED = "discovered"
+    EVIDENCE_PENDING = "evidence_pending"
+    EVIDENCE_READY = "evidence_ready"
+    DECISION_PENDING = "decision_pending"
+    DECIDED = "decided"
+    SUPPRESSED = "suppressed"
+    ALERT_PENDING = "alert_pending"
+    HUMAN_REVIEW = "human_review"
+    ALERTED = "alerted"
+    RESOLVED = "resolved"
+
+
+class MemoryKind(str, Enum):
+    WORKING = "working"
+    SHORT_TERM = "short_term"
+    LONG_TERM = "long_term"
+    SEMANTIC = "semantic"
+    PROCEDURAL = "procedural"
+
+
+class VerificationState(str, Enum):
+    UNVERIFIED = "unverified"
+    INFERRED = "inferred"
+    VERIFIED = "verified"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
+SEVERITY_RANK = {
+    Severity.P0: 0,
+    Severity.P1: 1,
+    Severity.P2: 2,
+    Severity.P3: 3,
+}
+
+
+class RawItem(BaseModel):
+    id: str = Field(min_length=1)
+    product: str = Field(min_length=1)
+    source: SourceType = SourceType.OTHER
+    created_at: datetime
+    version: str = ""
+    rating: float | None = Field(default=None, ge=0, le=5)
+    text: str = Field(min_length=1)
+    url: str = ""
+    is_competitor: bool = False
+
+    @field_validator("text")
+    @classmethod
+    def normalize_text(cls, value: str) -> str:
+        value = " ".join(value.split())
+        if not value:
+            raise ValueError("text cannot be blank")
+        return value
+
+
+class SemanticChunk(BaseModel):
+    chunk_id: str
+    raw_item_ids: list[str] = Field(min_length=1)
+    product: str
+    source: SourceType
+    text: str
+    token_count: int = Field(ge=1)
+    created_at: datetime
+    version: str = ""
+    is_competitor: bool = False
+    start_offset: int = Field(default=0, ge=0)
+    end_offset: int = Field(default=0, ge=0)
+    content_hash: str = ""
+
+
+class ChunkInsight(BaseModel):
+    chunk_id: str
+    evidence_ids: list[str] = Field(min_length=1)
+    product: str
+    event_type: str
+    feature: str
+    symptom: str
+    sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    confidence: float = Field(ge=0, le=1)
+    extracted_fact: str
+    created_at: datetime
+    version: str = ""
+
+
+class ChunkInsightBatch(BaseModel):
+    insights: list[ChunkInsight]
+
+
+class ChunkBatch(BaseModel):
+    chunks: list[SemanticChunk]
+
+
+class IncidentCandidate(BaseModel):
+    candidate_id: str
+    product: str
+    category: Literal[
+        "bug",
+        "complaint",
+        "security",
+        "privacy",
+        "data_loss",
+        "competitor_feature",
+        "other",
+    ]
+    feature: str
+    symptom: str
+    sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    confidence: float = Field(ge=0, le=1)
+    evidence_ids: list[str] = Field(min_length=1)
+    occurrence_count: int = Field(ge=1)
+    first_seen: datetime
+    last_seen: datetime
+    version: str = ""
+    summary: str
+
+
+class CandidateBatch(BaseModel):
+    candidates: list[IncidentCandidate]
+
+
+class MemoryHit(BaseModel):
+    document_id: str
+    document_type: Literal["raw_item", "incident", "knowledge"]
+    product: str
+    text: str
+    score: float = Field(ge=0, le=1)
+    vector_score: float = Field(ge=0, le=1)
+    keyword_score: float = Field(ge=0, le=1)
+    recency_score: float = Field(ge=0, le=1)
+    evidence_ids: list[str] = Field(default_factory=list)
+    created_at: datetime
+    memory_kind: MemoryKind = MemoryKind.SHORT_TERM
+    verification_state: VerificationState = VerificationState.UNVERIFIED
+
+
+class EvidencePack(BaseModel):
+    candidate: IncidentCandidate
+    raw_evidence: list[RawItem]
+    historical_hits: list[MemoryHit]
+    duplicate_probability: float = Field(ge=0, le=1)
+    source_count: int = Field(ge=0)
+    has_conflict: bool = False
+    sufficient: bool = False
+    retrieval_strategy: Literal["local_shallow", "local_deep", "cloud_or_manual"]
+    notes: str = ""
+    trace_id: str = ""
+    batch_id: str = ""
+
+
+class EvidenceRequest(BaseModel):
+    candidate: IncidentCandidate
+    strategy: Literal["local_shallow", "local_deep", "cloud_or_manual"]
+    as_of: datetime | None = None
+    trace_id: str = ""
+    batch_id: str = ""
+
+
+class AlertDecision(BaseModel):
+    decision_id: str
+    candidate_id: str
+    product: str
+    severity: Severity
+    should_alert: bool
+    requires_human_review: bool = False
+    reason: str
+    suggested_action: str
+    evidence_ids: list[str]
+    confidence: float = Field(ge=0, le=1)
+    fingerprint: str = ""
+    strategy: str = "local_shallow"
+    policy_features: list[float] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class DecisionFailure(BaseModel):
+    candidate_id: str
+    reason: str
+    attempts: int = Field(ge=1)
+    last_output: str = ""
+    traceback_text: str = ""
+    requires_human_review: bool = True
+
+
+class AgentError(BaseModel):
+    error_type: str
+    message: str
+    traceback_text: str = ""
+
+
+AgentPayload = (
+    ChunkBatch
+    | CandidateBatch
+    | IncidentCandidate
+    | EvidenceRequest
+    | EvidencePack
+    | AlertDecision
+    | DecisionFailure
+    | AgentError
+)
+
+
+class AgentMessage(BaseModel):
+    message_id: str
+    correlation_id: str | None = None
+    trace_id: str
+    batch_id: str
+    sender: AgentName
+    recipient: AgentName
+    message_type: MessageType
+    payload: AgentPayload
+    attempt: int = Field(default=0, ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+    deadline_at: datetime | None = None
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+
+class ToolSpec(BaseModel):
+    name: str
+    description: str
+    version: str = "1.0.0"
+    timeout_seconds: float = Field(default=10.0, gt=0)
+    max_retries: int = Field(default=0, ge=0, le=5)
+    side_effect: bool = False
+    required_permission: str
+    allowed_agents: list[AgentName]
+
+
+class ToolCall(BaseModel):
+    tool_call_id: str
+    trace_id: str
+    batch_id: str = ""
+    agent: AgentName
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ToolResult(BaseModel):
+    tool_call_id: str
+    tool_name: str
+    status: Literal["success", "timeout", "denied", "failed"]
+    output: dict[str, Any] = Field(default_factory=dict)
+    duration_ms: float = Field(ge=0)
+    attempts: int = Field(default=1, ge=1)
+    error: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class SkillSpec(BaseModel):
+    name: str
+    version: str
+    agent: AgentName
+    goal: str
+    allowed_tools: list[str] = Field(default_factory=list)
+    steps: list[str] = Field(default_factory=list)
+    stop_conditions: list[str] = Field(default_factory=list)
+    output_model: str
+    failure_action: Literal["retry", "human_review", "fail"] = "human_review"
+
+
+class ContextSectionUsage(BaseModel):
+    name: str
+    priority: int
+    included: bool
+    token_count: int = Field(default=0, ge=0)
+    max_tokens: int = Field(default=0, ge=0)
+    reason: str = ""
+
+
+class ContextManifest(BaseModel):
+    trace_id: str = ""
+    model: str = ""
+    context_window: int
+    input_budget: int
+    output_reserve: int
+    sections: list[ContextSectionUsage]
+    included_evidence_ids: list[str] = Field(default_factory=list)
+    excluded_evidence_ids: list[str] = Field(default_factory=list)
+    truncation_reason: str = ""
+    estimated_tokens: int = Field(ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class RetrievalSnapshot(BaseModel):
+    snapshot_id: str
+    trace_id: str = ""
+    batch_id: str = ""
+    query: str
+    product: str
+    top_k: int
+    as_of: datetime | None = None
+    vector_ranking: list[str] = Field(default_factory=list)
+    keyword_ranking: list[str] = Field(default_factory=list)
+    fused_ranking: list[str] = Field(default_factory=list)
+    selected_ids: list[str] = Field(default_factory=list)
+    filters: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class OutboxEvent(BaseModel):
+    event_id: str
+    event_type: Literal["feishu_alert", "http_ticket"]
+    aggregate_id: str
+    idempotency_key: str
+    payload: dict[str, Any]
+    status: Literal["pending", "processing", "sent", "retry_wait", "failed", "preview"] = "pending"
+    attempts: int = Field(default=0, ge=0)
+    last_error: str = ""
+    available_at: datetime = Field(default_factory=utc_now)
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class FeedbackLabel(str, Enum):
+    VALID = "valid"
+    FALSE_POSITIVE = "false_positive"
+    SEVERITY_TOO_HIGH = "severity_too_high"
+    SEVERITY_TOO_LOW = "severity_too_low"
+    DUPLICATE = "duplicate"
+    RESOLVED = "resolved"
+    MISSED_P0 = "missed_p0"
+
+
+class FeedbackEvent(BaseModel):
+    feedback_id: str
+    decision_id: str
+    label: FeedbackLabel
+    reward: float
+    comment: str = ""
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class TraceEvent(BaseModel):
+    trace_id: str
+    stage: str
+    status: Literal["started", "completed", "failed", "fallback"]
+    input_summary: str = ""
+    output_json: dict[str, Any] = Field(default_factory=dict)
+    duration_ms: float = Field(ge=0)
+    model: str = ""
+    error: str = ""
+    batch_id: str = ""
+    message_id: str = ""
+    queue_wait_ms: float = Field(default=0, ge=0)
+    reflection_attempts: int = Field(default=0, ge=0)
+    prompt_version: str = ""
+    skill_name: str = ""
+    skill_version: str = ""
+    tool_call_ids: list[str] = Field(default_factory=list)
+    context_manifest: dict[str, Any] = Field(default_factory=dict)
+    input_tokens: int = Field(default=0, ge=0)
+    output_tokens: int = Field(default=0, ge=0)
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ProductConfig(BaseModel):
+    own_product: str = "星河App"
+    competitors: list[str] = Field(default_factory=lambda: ["远航App", "光速App"])
+    competitor_urls: list[str] = Field(default_factory=list)
+
+    @field_validator("competitors")
+    @classmethod
+    def exactly_two_competitors(cls, value: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in value if item.strip()]
+        if len(cleaned) != 2:
+            raise ValueError("exactly two competitors are required")
+        return cleaned
+
+
+class RunReport(BaseModel):
+    batch_id: str
+    imported_count: int
+    deduplicated_count: int
+    chunk_count: int
+    candidates: list[IncidentCandidate]
+    evidence_packs: list[EvidencePack]
+    decisions: list[AlertDecision]
+    traces: list[TraceEvent]
+    elapsed_seconds: float
+    alert_previews: list[dict[str, Any]] = Field(default_factory=list)
+    final_state: RunState = RunState.COMPLETED
+
+
+class EvaluationResult(BaseModel):
+    total_cases: int
+    structured_success_rate: float
+    p01_recall: float
+    severity_macro_f1: float
+    duplicate_block_rate: float
+    evidence_trace_rate: float
+    elapsed_seconds: float
+    details: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class TicketRequest(BaseModel):
+    trace_id: str
+    decision: AlertDecision
+
+
+class TicketResponse(BaseModel):
+    ticket_id: str
+    status: Literal["created", "rejected"]
+    received_at: datetime = Field(default_factory=utc_now)

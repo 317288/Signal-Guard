@@ -1,0 +1,4 @@
+[console_scripts]
+signalguard = signalguard.cli:main
+signalguard-benchmark = signalguard.model_benchmark:main
+signalguard-ticket-agent = signalguard.ticket_agent:main

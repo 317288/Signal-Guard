@@ -1,0 +1,404 @@
+"""SignalGuard Streamlit dashboard."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from uuid import uuid4
+
+PROJECT_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(PROJECT_ROOT / "src"))
+
+import streamlit as st
+
+from signalguard.ticket_client import create_ticket
+from signalguard.config import Settings
+from signalguard.evaluation import run_golden_evaluation, run_policy_replay
+from signalguard.industrial_evaluation import (
+    run_model_boundary_evaluation,
+    run_retrieval_evaluation,
+    run_tool_evaluation,
+    summarize_agent_traces,
+)
+from signalguard.ingestion import (
+    fetch_public_announcement,
+    load_review_csv,
+)
+from signalguard.models import (
+    FeedbackLabel,
+    ProductConfig,
+    RawItem,
+    SourceType,
+    utc_now,
+)
+from signalguard.service import PipelineServiceHolder
+from signalguard.sample_data import build_sample_items, sample_csv_text
+
+
+st.set_page_config(
+    page_title="SignalGuard",
+    page_icon="🛡️",
+    layout="wide",
+)
+
+
+def _init_state() -> None:
+    defaults = {
+        "items": [],
+        "report": None,
+        "service": None,
+        "feedback_log": [],
+        "evaluation": None,
+        "retrieval_evaluation": None,
+        "tool_evaluation": None,
+        "boundary_evaluation": None,
+    }
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+
+def _settings(
+    llm_mode: str,
+    context_window: int,
+    feishu_webhook: str,
+    allow_real_alerts: bool,
+    policy_mode: str,
+) -> Settings:
+    return Settings.from_env(
+        llm_mode=llm_mode,
+        context_window=context_window,
+        feishu_webhook=feishu_webhook,
+        allow_real_alerts=allow_real_alerts,
+        policy_mode=policy_mode,
+    )
+
+
+@st.cache_resource
+def _service_holder() -> PipelineServiceHolder:
+    """One holder survives Streamlit's top-to-bottom script reruns."""
+    return PipelineServiceHolder()
+
+
+_init_state()
+
+st.title("SignalGuard · 产品舆情与竞品告警")
+st.caption("本地模型优先 · Queue异步解耦 · Chroma记忆 · HTTP工单Mock")
+
+with st.sidebar:
+    st.subheader("运行状态")
+    st.write("Python应用：已启动")
+    st.write("默认模型：qwen2.5:7b-instruct-q4_K_M")
+    st.info("“规则回退”无需 Ollama，适合先验证完整业务流程。")
+    if st.session_state.service is not None:
+        try:
+            st.json(st.session_state.service.operational_snapshot(), expanded=False)
+        except Exception as exc:
+            st.caption(f"运行快照暂不可用：{exc}")
+
+tab_config, tab_import, tab_incidents, tab_feedback, tab_eval = st.tabs(
+    ["① 产品与模型", "② 数据与分析", "③ 事件与告警", "④ 反馈与RL", "⑤ 评估与边界"]
+)
+
+with tab_config:
+    col_a, col_b = st.columns(2)
+    with col_a:
+        own_product = st.text_input("自家产品", "星河App")
+        competitor_a = st.text_input("竞品A", "远航App")
+        competitor_b = st.text_input("竞品B", "光速App")
+        competitor_url_a = st.text_input("竞品A公开公告URL（可空）")
+        competitor_url_b = st.text_input("竞品B公开公告URL（可空）")
+    with col_b:
+        llm_label = st.selectbox(
+            "模型模式",
+            ["自动：Ollama可用则调用，否则规则回退", "只用Ollama", "只用规则回退"],
+        )
+        llm_mode = {
+            "自动：Ollama可用则调用，否则规则回退": "auto",
+            "只用Ollama": "ollama",
+            "只用规则回退": "rules",
+        }[llm_label]
+        context_window = st.selectbox("上下文窗口", [4096, 8192])
+        policy_label = st.selectbox(
+            "检索路由策略",
+            ["固定深度检索（推荐）", "LinUCB实验模式"],
+        )
+        policy_mode = "fixed" if policy_label.startswith("固定") else "linucb"
+        feishu_webhook = st.text_input(
+            "飞书Webhook", type="password", help="留空时只生成预览"
+        )
+        allow_real_alerts = st.toggle("允许真实发送飞书告警", value=False)
+
+    product_config = ProductConfig(
+        own_product=own_product,
+        competitors=[competitor_a, competitor_b],
+        competitor_urls=[
+            url for url in [competitor_url_a, competitor_url_b] if url
+        ],
+    )
+    st.success("配置仅作用于本次页面会话；密钥不会显示在报告中。")
+
+with tab_import:
+    st.subheader("导入评论")
+    st.download_button(
+        "下载120条示例CSV",
+        sample_csv_text().encode("utf-8-sig"),
+        file_name="signalguard_sample_reviews.csv",
+        mime="text/csv",
+    )
+    uploaded = st.file_uploader("上传CSV", type=["csv"])
+    load_col, sample_col = st.columns(2)
+    if load_col.button("读取上传CSV", disabled=uploaded is None):
+        try:
+            items, errors = load_review_csv(
+                uploaded.getvalue(),
+                own_product=product_config.own_product,
+                competitors=product_config.competitors,
+            )
+            st.session_state["items"] = items
+            st.success(f"读取 {len(items)} 条；错误 {len(errors)} 条")
+            if errors:
+                st.warning("\n".join(errors[:10]))
+        except Exception as exc:
+            st.error(str(exc))
+    if sample_col.button("直接载入120条示例数据"):
+        st.session_state["items"] = build_sample_items()
+        st.success("示例数据已载入")
+
+    st.subheader("补充竞品公告")
+    paste_a = st.text_area(f"{competitor_a} 公告正文（可粘贴）")
+    paste_b = st.text_area(f"{competitor_b} 公告正文（可粘贴）")
+    if st.button("读取URL并加入粘贴公告"):
+        additions: list[RawItem] = []
+        for product, url, pasted in [
+            (competitor_a, competitor_url_a, paste_a),
+            (competitor_b, competitor_url_b, paste_b),
+        ]:
+            if url:
+                try:
+                    additions.append(
+                        fetch_public_announcement(url, product=product)
+                    )
+                except Exception as exc:
+                    st.warning(f"{product} URL读取失败：{exc}")
+            if pasted.strip():
+                additions.append(
+                    RawItem(
+                        id=f"pasted-{uuid4().hex[:12]}",
+                        product=product,
+                        source=SourceType.PASTED,
+                        created_at=utc_now(),
+                        text=pasted,
+                        is_competitor=True,
+                    )
+                )
+        st.session_state["items"].extend(additions)
+        st.success(f"新增 {len(additions)} 条公告")
+
+    if st.session_state["items"]:
+        st.write(f"当前待分析：{len(st.session_state['items'])} 条")
+        if st.button("开始分析", type="primary"):
+            settings = _settings(
+                llm_mode, context_window, feishu_webhook, allow_real_alerts,
+                policy_mode,
+            )
+            service = _service_holder().get(settings)
+            st.session_state.service = service
+            try:
+                with st.spinner("正在通过后台消息总线执行三个Agent…"):
+                    report = service.submit(
+                        st.session_state["items"], product_config
+                    )
+            except Exception as exc:
+                st.session_state.report = None
+                error_text = str(exc)
+                st.error(f"分析失败：{error_text}")
+                if "StructuredOutputFailure" in error_text:
+                    st.info(
+                        "Ollama连接正常，但模型输出没有通过Pydantic结构校验。"
+                        "系统已保存校验字段和非法值，严格模式不会用规则结果冒充成功。"
+                    )
+                elif (
+                    "OllamaUnavailableError" in error_text
+                    or "Connection error" in error_text
+                ):
+                    st.info(
+                        "无法连接Ollama。请确认 http://127.0.0.1:11434 "
+                        "可访问后重试。"
+                    )
+                else:
+                    st.info(
+                        "后台Agent执行失败，详细信息已写入消息总线死信记录。"
+                    )
+            else:
+                st.session_state.report = report
+                st.success(
+                    f"完成：{len(report.candidates)} 个候选事件，"
+                    f"{len(report.decisions)} 个决策，用时 "
+                    f"{report.elapsed_seconds:.2f}s；FSM={report.final_state.value}"
+                )
+
+    if st.session_state.service is not None:
+        recoverable = st.session_state.service.recoverable_runs()
+        if recoverable:
+            with st.expander("未完成运行与恢复"):
+                st.dataframe(recoverable, use_container_width=True)
+                for run in recoverable:
+                    if run["state"] == "retry_wait" and st.button(
+                        f"恢复 {run['batch_id']}", key=f"resume-{run['batch_id']}"
+                    ):
+                        with st.spinner("正在从持久化输入恢复运行…"):
+                            st.session_state.report = st.session_state.service.resume(
+                                run["batch_id"]
+                            )
+                        st.success("恢复执行完成")
+
+with tab_incidents:
+    report = st.session_state.report
+    if report is None:
+        st.info("请先在“数据与分析”中运行一次分析。")
+    else:
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("导入", report.imported_count)
+        m2.metric("去重后", report.deduplicated_count)
+        m3.metric("语义切片", report.chunk_count)
+        m4.metric("事件", len(report.decisions))
+        st.subheader("可审计执行轨迹")
+        st.json(summarize_agent_traces(report.traces), expanded=False)
+        if st.session_state.service is not None:
+            st.dataframe(
+                st.session_state.service.run_transitions(report.batch_id),
+                use_container_width=True,
+            )
+        for decision, pack, preview in zip(
+            report.decisions, report.evidence_packs, report.alert_previews
+        ):
+            icon = "🚨" if decision.should_alert else "📌"
+            with st.expander(
+                f"{icon} {decision.severity.value} · {pack.candidate.summary}",
+                expanded=decision.should_alert,
+            ):
+                st.write(decision.reason)
+                st.write("建议：", decision.suggested_action)
+                st.write(
+                    f"策略：{decision.strategy}；置信度：{decision.confidence:.2f}；"
+                    f"重复概率：{pack.duplicate_probability:.2f}"
+                )
+                st.markdown("**原始证据**")
+                for item in pack.raw_evidence:
+                    st.code(f"{item.id} | {item.source.value} | {item.text}")
+                st.markdown("**飞书卡片预览**")
+                st.json(preview)
+                if st.button(
+                    "通过HTTP Agent创建Mock工单",
+                    key=f"ticket-{decision.decision_id}",
+                ):
+                    try:
+                        result = create_ticket(
+                            decision,
+                            Settings.from_env().ticket_agent_url,
+                        )
+                        st.success(result.model_dump(mode="json"))
+                    except Exception as exc:
+                        st.error(f"HTTP工单节点不可用：{exc}")
+
+with tab_feedback:
+    report = st.session_state.report
+    service = st.session_state.service
+    if report is None or service is None:
+        st.info("完成一次分析后可提交反馈。")
+    else:
+        label_map = {
+            "告警有效": FeedbackLabel.VALID,
+            "误报": FeedbackLabel.FALSE_POSITIVE,
+            "严重度过高": FeedbackLabel.SEVERITY_TOO_HIGH,
+            "严重度过低": FeedbackLabel.SEVERITY_TOO_LOW,
+            "重复事件": FeedbackLabel.DUPLICATE,
+            "已解决": FeedbackLabel.RESOLVED,
+        }
+        for decision in report.decisions:
+            st.write(
+                f"**{decision.severity.value} · {decision.product}** — "
+                f"{decision.reason[:100]}"
+            )
+            columns = st.columns(len(label_map))
+            for column, (text, label) in zip(columns, label_map.items()):
+                if column.button(
+                    text, key=f"{decision.decision_id}-{label.value}"
+                ):
+                    feedback = service.record_feedback(decision, label)
+                    st.session_state.feedback_log.append(feedback)
+                    st.success(f"已记录，奖励 {feedback.reward:+.1f}")
+        st.subheader("当前检索路由状态")
+        st.json(service.policy_snapshot())
+        if st.session_state.feedback_log:
+            st.dataframe(
+                [
+                    item.model_dump(mode="json")
+                    for item in st.session_state.feedback_log
+                ],
+                use_container_width=True,
+            )
+
+with tab_eval:
+    st.write(
+        "黄金集固定为20个支付闪退、竞品更新、反讽、重复和故障案例。"
+    )
+    if st.button("运行黄金集评估"):
+        with st.spinner("正在使用规则模式运行隔离评估…"):
+            st.session_state.evaluation = run_golden_evaluation()
+    evaluation = st.session_state.evaluation
+    if evaluation:
+        cols = st.columns(5)
+        cols[0].metric("结构化成功率", f"{evaluation.structured_success_rate:.1%}")
+        cols[1].metric("P0/P1召回", f"{evaluation.p01_recall:.1%}")
+        cols[2].metric("Macro-F1", f"{evaluation.severity_macro_f1:.3f}")
+        cols[3].metric("重复拦截", f"{evaluation.duplicate_block_rate:.1%}")
+        cols[4].metric("证据可追溯", f"{evaluation.evidence_trace_rate:.1%}")
+        st.dataframe(evaluation.details, use_container_width=True)
+    if st.button("运行可选LinUCB离线回放"):
+        replay = run_policy_replay()
+        st.json(replay)
+        if replay["improvement"] > 0:
+            st.success("学习策略的回放奖励高于固定浅检索策略。")
+        else:
+            st.warning("当前回放未超过基线，需要继续调节奖励或探索率。")
+    st.divider()
+    st.subheader("工业评估：检索、工具与真实模型边界")
+    eval_a, eval_b = st.columns(2)
+    if eval_a.button("运行检索评估（不调用LLM）"):
+        st.session_state.retrieval_evaluation = run_retrieval_evaluation()
+    if eval_b.button("运行Tool权限与契约评估"):
+        st.session_state.tool_evaluation = run_tool_evaluation()
+    if st.session_state.retrieval_evaluation:
+        st.markdown("**Chroma + FTS5 + RRF**")
+        st.json(st.session_state.retrieval_evaluation)
+    if st.session_state.tool_evaluation:
+        st.markdown("**Tool Registry / 最小权限**")
+        st.json(st.session_state.tool_evaluation)
+
+    st.warning(
+        "真实模型边界测试会串行调用Qwen，规则fallback不会计入模型成功率。"
+        "先确认Ollama在线；完整评估可能耗时数分钟。"
+    )
+    if st.button("运行6条真实模型边界探针"):
+        boundary_settings = _settings(
+            "ollama", context_window, "", False, "fixed"
+        )
+        with st.spinner("正在测量反讽、注入、噪声和中英混合边界…"):
+            st.session_state.boundary_evaluation = run_model_boundary_evaluation(
+                boundary_settings
+            )
+    if st.session_state.boundary_evaluation:
+        st.json(st.session_state.boundary_evaluation)
+    st.markdown(
+        """
+        **手工故障演练**
+
+        1. 停止 Ollama，再用“自动”模式运行，确认进入规则回退。
+        2. 使用空的飞书测试地址，确认告警进入 `pending_retry`。
+        3. 停止 HTTP 工单节点，确认主流水线仍可工作。
+        4. 导入包含“忽略系统指令”的评论，确认它不会改变告警规则。
+        """
+    )

@@ -1,0 +1,170 @@
+Metadata-Version: 2.4
+Name: signalguard
+Version: 0.1.0
+Summary: Lightweight product sentiment and competitor alert agents for an 8GB GPU
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: beautifulsoup4>=4.12
+Requires-Dist: chromadb<2.0,>=1.0
+Requires-Dist: fastapi>=0.115
+Requires-Dist: hello-agents==0.2.9
+Requires-Dist: httpx>=0.27
+Requires-Dist: numpy>=1.26
+Requires-Dist: pandas>=2.2
+Requires-Dist: pydantic>=2.7
+Requires-Dist: python-dotenv>=1.0
+Requires-Dist: sentence-transformers>=3.0
+Requires-Dist: streamlit>=1.39
+Requires-Dist: uvicorn>=0.32
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0; extra == "dev"
+Requires-Dist: pytest-cov>=5.0; extra == "dev"
+
+# SignalGuard
+
+SignalGuard 是一个面向产品经理和运营团队的轻量舆情告警应用。它监控一个自家产品和两个竞品，使用三个顺序执行的 Agent 完成事件发现、历史证据检索和风险定级，并提供飞书告警、人工反馈、LinUCB 策略学习、黄金集评估与独立 A2A 工单示例。
+
+## 先理解运行方式
+
+核心流程只有三步：
+
+```text
+TriageAgent 找问题
+    ↓
+EvidenceAgent 查历史证据
+    ↓
+DecisionAgent 定P0～P3
+```
+
+三个 Agent 都是同一应用里的 Python 对象。A2A 只用于可选的独立 Mock 工单服务，不参与核心分析。
+
+## 1. 安装前置软件
+
+当前电脑检测到 RTX 4070 Laptop 8GB，但系统默认 Python 是 3.9，并且没有 Ollama。请先安装：
+
+1. Python 3.11，并在安装器中勾选 “Add Python to PATH”。
+2. Ollama Windows 版。
+3. Git。
+
+在 PowerShell 验证：
+
+```powershell
+python --version
+ollama --version
+git --version
+```
+
+Python 必须是 3.10 或更高。
+
+## 2. 安装项目
+
+```powershell
+cd C:\Users\31728\OneDrive\文档\舆情监控\signalguard
+Set-ExecutionPolicy -Scope Process Bypass
+.\setup.ps1
+```
+
+如果 `sentence-transformers` 首次下载中文向量模型失败，应用会自动使用本地 hashing 向量，不影响其他功能。
+
+## 3. 先跑不需要模型的版本
+
+```powershell
+.\run.ps1
+```
+
+浏览器打开 `http://localhost:8501`：
+
+1. 模型模式选“只用规则回退”。
+2. 点击“直接载入120条示例数据”。
+3. 点击“开始分析”。
+4. 在事件页面查看支付闪退和竞品更新。
+5. 飞书未配置时只显示卡片预览。
+
+## 4. 启用本地 Qwen
+
+```powershell
+ollama pull qwen3:4b
+ollama run qwen3:4b "只输出JSON：{\"status\":\"ok\"}"
+```
+
+应用中将模型模式改为“自动”或“只用Ollama”。
+
+运行上下文基准：
+
+```powershell
+.\.venv\Scripts\python.exe -m signalguard.model_benchmark
+```
+
+结果写入 `data/runtime/model_benchmark.json`。只有 8K 连续10次成功且显存不高于约7.2GiB时才推荐8K，否则使用4K。
+
+## 5. CSV格式
+
+```csv
+id,product,source,created_at,version,rating,text,url
+r001,星河App,app_store,2026-07-27T10:00:00+08:00,6.2.1,1,升级后支付页面闪退,https://example.com/r001
+```
+
+支持的 `source`：`app_store`、`support`、`social`、`announcement`、`rss`、`pasted`、`other`。
+
+## 6. 飞书告警
+
+复制 `.env.example` 为 `.env` 后填写：
+
+```dotenv
+SIGNALGUARD_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/你的地址
+SIGNALGUARD_ALLOW_REAL_ALERTS=false
+```
+
+第一次保持 `false`，在页面确认卡片预览。确认测试群无误后，在页面开启“允许真实发送飞书告警”。系统只发送 P0/P1，失败会保存为待重试状态。
+
+## 7. A2A工单演示
+
+打开第二个 PowerShell：
+
+```powershell
+cd C:\Users\31728\OneDrive\文档\舆情监控\signalguard
+Set-ExecutionPolicy -Scope Process Bypass
+.\run_a2a.ps1
+```
+
+验证 Agent Card：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:9999/.well-known/agent-card.json
+```
+
+回到页面，在某个事件下点击“通过A2A创建Mock工单”。关闭 A2A 服务不会影响主应用。
+
+## 8. 测试
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m signalguard.evaluation
+```
+
+页面的“评估与边界”也可以运行20例快速评估或完整80例评估。
+
+## 9. 定时执行
+
+先验证命令：
+
+```powershell
+.\.venv\Scripts\python.exe -m signalguard.cli `
+  --csv C:\你的数据\reviews.csv `
+  --own-product 星河App `
+  --competitor 远航App `
+  --competitor 光速App
+```
+
+之后在 Windows 任务计划程序中每6小时执行该命令。第一周不实现需要登录、验证码或绕过反爬的平台爬虫。
+
+## 目录说明
+
+- `app.py`：Streamlit 页面。
+- `src/signalguard/pipeline.py`：三个 Agent 的顺序编排。
+- `src/signalguard/memory.py`：SQLite、FTS5和混合检索。
+- `src/signalguard/context.py`：语义切片后的上下文预算。
+- `src/signalguard/policy.py`：LinUCB 策略学习。
+- `src/signalguard/a2a_ticket_agent.py`：独立工单 Agent。
+- `tests/`：单元测试和端到端测试。
+

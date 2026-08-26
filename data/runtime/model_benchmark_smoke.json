@@ -1,0 +1,33 @@
+{
+  "preflight": {
+    "ollama_url": "http://127.0.0.1:11434",
+    "model": "qwen2.5:7b-instruct-q4_K_M",
+    "status": "passed"
+  },
+  "results": [
+    {
+      "context_window": 4096,
+      "runs": 1,
+      "successful_runs": 1,
+      "failed_runs": 0,
+      "json_success_rate": 1.0,
+      "average_seconds": 3.7388140999828465,
+      "baseline_gpu_memory_mib": 1654.0,
+      "peak_gpu_memory_mib": 6332.0,
+      "errors": []
+    },
+    {
+      "context_window": 8192,
+      "runs": 1,
+      "successful_runs": 1,
+      "failed_runs": 0,
+      "json_success_rate": 1.0,
+      "average_seconds": 4.702282400015974,
+      "baseline_gpu_memory_mib": 6332.0,
+      "peak_gpu_memory_mib": 6560.0,
+      "errors": []
+    }
+  ],
+  "recommended_context_window": 8192,
+  "recommendation_reason": "8K completed every run and stayed within the 8GB safety limit"
+}
