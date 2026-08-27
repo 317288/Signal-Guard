@@ -56,11 +56,56 @@ class MemoryStore:
         self._create_schema()
         self.embedder = CPUEmbedder(embedding_model)
         self.chroma = ChromaIndex(chroma_path, self.embedder)
+        self._rehydrate_vector_index()
 
     def close(self) -> None:
         with self._lock:
             self.chroma.close()
             self.connection.close()
+
+    @staticmethod
+    def _batches(items: list[Any], size: int = 64):
+        for index in range(0, len(items), size):
+            yield items[index:index + size]
+
+    def _rehydrate_vector_index(self) -> None:
+        """Rebuild a newly namespaced Chroma index from SQLite source data.
+
+        SQLite is intentionally the source of truth. This makes an embedding
+        model/dimension change recoverable without deleting old vector files or
+        silently losing historical incidents.
+        """
+        if not self.chroma.is_empty():
+            return
+        with self._lock:
+            chunk_rows = self.connection.execute(
+                "SELECT payload_json FROM chunks ORDER BY chunk_id"
+            ).fetchall()
+            incident_rows = self.connection.execute(
+                "SELECT payload_json, summary FROM incidents ORDER BY created_at"
+            ).fetchall()
+            knowledge_rows = self.connection.execute(
+                """SELECT knowledge_id, product, text, knowledge_type
+                FROM knowledge_items ORDER BY created_at"""
+            ).fetchall()
+        chunks = [
+            SemanticChunk.model_validate_json(row["payload_json"])
+            for row in chunk_rows
+        ]
+        incidents = [
+            (AlertDecision.model_validate_json(row["payload_json"]), row["summary"])
+            for row in incident_rows
+        ]
+        knowledge = [dict(row) for row in knowledge_rows]
+        for batch in self._batches(chunks):
+            self.chroma.upsert_chunks(batch)
+        for decision, summary in incidents:
+            self.chroma.upsert_incident(decision, summary)
+        for item in knowledge:
+            self.chroma.upsert_knowledge(
+                item["knowledge_id"], item["product"], item["text"],
+                item["knowledge_type"],
+            )
 
     def _create_schema(self) -> None:
         with self._lock:
@@ -730,6 +775,15 @@ class MemoryStore:
             "runs": {row["state"]: row["count"] for row in run_rows},
             "outbox": {row["status"]: row["count"] for row in outbox_rows},
             "messages": {row["status"]: row["count"] for row in message_rows},
+            "vector_index": {
+                "model": self.embedder.model_name,
+                "backend": self.embedder.backend,
+                "dimension": self.embedder.dimension,
+                "namespace": self.chroma.namespace,
+                "raw_vectors": self.chroma.raw.count(),
+                "incident_vectors": self.chroma.incidents.count(),
+                "knowledge_vectors": self.chroma.known_bugs.count(),
+            },
             **counts,
         }
 

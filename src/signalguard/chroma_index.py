@@ -80,15 +80,30 @@ class ChromaIndex:
         path.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
         self.client = chromadb.PersistentClient(path=str(path))
-        metadata = {"hnsw:space": "cosine"}
+        identity = f"{embedder.model_name}|{embedder.dimension}"
+        self.namespace = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
+        metadata = {
+            "hnsw:space": "cosine",
+            "embedding_model": embedder.model_name,
+            "embedding_dimension": embedder.dimension,
+        }
+        # A Chroma collection has one immutable vector dimension. Namespacing by
+        # model identity prevents a previous 384-D index from receiving BGE's
+        # 512-D vectors while preserving the old collection for rollback/audit.
         self.raw = self.client.get_or_create_collection(
-            "raw_evidence", metadata=metadata
+            f"raw_evidence_{self.namespace}", metadata=metadata
         )
         self.incidents = self.client.get_or_create_collection(
-            "historical_incidents", metadata=metadata
+            f"historical_incidents_{self.namespace}", metadata=metadata
         )
         self.known_bugs = self.client.get_or_create_collection(
-            "known_bugs", metadata=metadata
+            f"known_bugs_{self.namespace}", metadata=metadata
+        )
+
+    def is_empty(self) -> bool:
+        return not any(
+            collection.count()
+            for collection in (self.raw, self.incidents, self.known_bugs)
         )
 
     def close(self) -> None:

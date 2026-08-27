@@ -197,6 +197,35 @@ class ContextAndMemoryTests(TempProject):
         self.assertLessEqual(estimate_tokens(prompt), compiler.input_budget)
         self.assertLessEqual(usage["total"], usage["budget"])
 
+    def test_chroma_dimension_change_uses_new_namespace_and_rehydrates(self) -> None:
+        db_path = self.root / "dimension.db"
+        chroma_path = self.root / "dimension-chroma"
+        item = RawItem(
+            id="dimension-review", product="星河App",
+            source=SourceType.APP_STORE, created_at=NOW,
+            text="支付页面闪退",
+        )
+        first = MemoryStore(db_path, chroma_path, "hashing")
+        first.save_raw_items([item])
+        first.save_chunks(make_semantic_chunks([item]))
+        old_namespace = first.chroma.namespace
+        first.close()
+
+        # Simulate switching from an old 384-D model to BGE's 512-D output.
+        with patch(
+            "signalguard.memory.CPUEmbedder",
+            return_value=CPUEmbedder("hashing", dimension=512),
+        ):
+            second = MemoryStore(db_path, chroma_path, "bge-test-512")
+        self.assertNotEqual(second.chroma.namespace, old_namespace)
+        self.assertEqual(second.chroma.embedder.dimension, 512)
+        self.assertEqual(second.chroma.raw.count(), 1)
+        self.assertEqual(
+            second.chroma.search("支付闪退", "星河App", 5),
+            ["raw:dimension-review"],
+        )
+        second.close()
+
     def test_hybrid_retrieval_finds_known_incident(self) -> None:
         store = MemoryStore(
             self.root / "memory.db",
