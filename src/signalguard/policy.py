@@ -45,6 +45,9 @@ class FixedRoutingPolicy:
     def update(self, action: str, features: list[float], reward: float) -> None:
         return
 
+    def replace_feedback(self, previous: object | None, current: object) -> None:
+        return
+
     @staticmethod
     def reward_for(label: FeedbackLabel, strategy: str) -> float:
         return LinUCBPolicy.reward_for(label, strategy)
@@ -77,6 +80,7 @@ class LinUCBPolicy:
         self.b = [np.zeros(dimension, dtype=float) for _ in ACTIONS]
         self.counts = [0 for _ in ACTIONS]
         self._load()
+        self._rebuild_from_current_feedback()
 
     def _load(self) -> None:
         payload = self.store.load_policy_state(self.name)
@@ -101,6 +105,32 @@ class LinUCBPolicy:
                 "actions": list(ACTIONS),
             },
         )
+
+    def _rebuild_from_current_feedback(self) -> None:
+        """Repair legacy double-counting and make current annotations canonical."""
+        active = self.store.list_current_feedback()
+        if not active:
+            return
+        self.A = [np.eye(self.dimension, dtype=float) for _ in ACTIONS]
+        self.b = [np.zeros(self.dimension, dtype=float) for _ in ACTIONS]
+        self.counts = [0 for _ in ACTIONS]
+        for feedback in active:
+            action = feedback.strategy
+            features = feedback.policy_features
+            if action not in ACTIONS or len(features) != self.dimension:
+                decision = self.store.get_decision(feedback.decision_id)
+                if decision is None:
+                    continue
+                action = decision.strategy
+                features = decision.policy_features
+            if action not in ACTIONS or len(features) != self.dimension:
+                continue
+            index = ACTIONS.index(action)
+            x = np.asarray(features, dtype=float)
+            self.A[index] += np.outer(x, x)
+            self.b[index] += feedback.reward * x
+            self.counts[index] += 1
+        self._save()
 
     @staticmethod
     def features(
@@ -157,6 +187,33 @@ class LinUCBPolicy:
         self.b[index] += reward * x
         self.counts[index] += 1
         self._save()
+
+    def retract(self, action: str, features: list[float], reward: float) -> None:
+        """Remove one previously applied observation from the sufficient stats."""
+        if action not in ACTIONS or len(features) != self.dimension:
+            return
+        index = ACTIONS.index(action)
+        if self.counts[index] <= 0:
+            return
+        x = np.asarray(features, dtype=float)
+        self.A[index] -= np.outer(x, x)
+        self.b[index] -= reward * x
+        self.counts[index] -= 1
+        self._save()
+
+    def replace_feedback(self, previous: object | None, current: object) -> None:
+        """Make policy learning reflect only the current feedback revision."""
+        if previous is not None:
+            self.retract(
+                getattr(previous, "strategy", ""),
+                getattr(previous, "policy_features", []),
+                getattr(previous, "reward", 0.0),
+            )
+        self.update(
+            getattr(current, "strategy", ""),
+            getattr(current, "policy_features", []),
+            getattr(current, "reward", 0.0),
+        )
 
     @staticmethod
     def reward_for(label: FeedbackLabel, strategy: str) -> float:

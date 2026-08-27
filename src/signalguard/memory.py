@@ -99,6 +99,14 @@ class MemoryStore:
                     label TEXT NOT NULL, reward REAL NOT NULL, payload_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_feedback_decision_created
+                ON feedback(decision_id, created_at);
+                CREATE TABLE IF NOT EXISTS current_feedback (
+                    decision_id TEXT PRIMARY KEY, feedback_id TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL, reward REAL NOT NULL, payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    FOREIGN KEY(feedback_id) REFERENCES feedback(feedback_id)
+                );
                 CREATE TABLE IF NOT EXISTS traces (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, trace_id TEXT NOT NULL,
                     stage TEXT NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL,
@@ -188,6 +196,22 @@ class MemoryStore:
                 )
             except sqlite3.OperationalError:
                 self.fts_available = False
+            # Upgrade older databases without discarding their append-only audit log.
+            # The newest historic row becomes the single active feedback per decision.
+            self.connection.execute(
+                """INSERT OR IGNORE INTO current_feedback
+                (decision_id, feedback_id, label, reward, payload_json, updated_at)
+                SELECT f.decision_id, f.feedback_id, f.label, f.reward,
+                       f.payload_json, f.created_at
+                FROM feedback f
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM feedback newer
+                    WHERE newer.decision_id=f.decision_id AND (
+                        newer.created_at > f.created_at OR
+                        (newer.created_at=f.created_at AND newer.feedback_id > f.feedback_id)
+                    )
+                )"""
+            )
             self.connection.commit()
 
     def save_raw_items(self, items: list[RawItem]) -> None:
@@ -365,19 +389,79 @@ class MemoryStore:
             ).fetchall()
         return [AlertDecision.model_validate_json(row["payload_json"]) for row in rows]
 
+    def get_decision(self, decision_id: str) -> AlertDecision | None:
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT payload_json FROM incidents WHERE decision_id=?",
+                (decision_id,),
+            ).fetchone()
+        return AlertDecision.model_validate_json(row["payload_json"]) if row else None
+
     def decision_exists(self, fingerprint: str) -> bool:
         with self._lock:
             return self.connection.execute(
                 "SELECT 1 FROM incidents WHERE fingerprint=?", (fingerprint,)
             ).fetchone() is not None
 
-    def save_feedback(self, feedback: FeedbackEvent) -> None:
+    def get_current_feedback(self, decision_id: str) -> FeedbackEvent | None:
         with self._lock:
+            row = self.connection.execute(
+                "SELECT payload_json FROM current_feedback WHERE decision_id=?",
+                (decision_id,),
+            ).fetchone()
+        return FeedbackEvent.model_validate_json(row["payload_json"]) if row else None
+
+    def list_feedback_history(self, decision_id: str) -> list[FeedbackEvent]:
+        with self._lock:
+            rows = self.connection.execute(
+                """SELECT payload_json FROM feedback WHERE decision_id=?
+                ORDER BY created_at DESC, feedback_id DESC""",
+                (decision_id,),
+            ).fetchall()
+        return [FeedbackEvent.model_validate_json(row["payload_json"]) for row in rows]
+
+    def list_current_feedback(self) -> list[FeedbackEvent]:
+        with self._lock:
+            rows = self.connection.execute(
+                "SELECT payload_json FROM current_feedback ORDER BY updated_at"
+            ).fetchall()
+        return [FeedbackEvent.model_validate_json(row["payload_json"]) for row in rows]
+
+    def save_feedback(
+        self, feedback: FeedbackEvent
+    ) -> tuple[FeedbackEvent | None, bool]:
+        """Append an audit event and atomically replace the active annotation.
+
+        Returns ``(previous, changed)``. Re-submitting the active label is
+        idempotent and does not create another history row.
+        """
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT payload_json FROM current_feedback WHERE decision_id=?",
+                (feedback.decision_id,),
+            ).fetchone()
+            previous = (
+                FeedbackEvent.model_validate_json(row["payload_json"])
+                if row else None
+            )
+            if previous and previous.label == feedback.label:
+                return previous, False
             self.connection.execute(
-                """INSERT OR REPLACE INTO feedback
+                """INSERT INTO feedback
                 (feedback_id, decision_id, label, reward, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)""",
                 (feedback.feedback_id, feedback.decision_id, feedback.label.value,
+                 feedback.reward, feedback.model_dump_json(), _iso(feedback.created_at)),
+            )
+            self.connection.execute(
+                """INSERT INTO current_feedback
+                (decision_id, feedback_id, label, reward, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(decision_id) DO UPDATE SET
+                  feedback_id=excluded.feedback_id, label=excluded.label,
+                  reward=excluded.reward, payload_json=excluded.payload_json,
+                  updated_at=excluded.updated_at""",
+                (feedback.decision_id, feedback.feedback_id, feedback.label.value,
                  feedback.reward, feedback.model_dump_json(), _iso(feedback.created_at)),
             )
             if feedback.label in {FeedbackLabel.VALID, FeedbackLabel.RESOLVED}:
@@ -390,13 +474,24 @@ class MemoryStore:
                 )
             elif feedback.label in {FeedbackLabel.FALSE_POSITIVE, FeedbackLabel.DUPLICATE}:
                 self.connection.execute(
-                    """UPDATE memory_records SET verification_state=?, updated_at=?
+                    """UPDATE memory_records SET memory_kind=?, verification_state=?, updated_at=?
                     WHERE document_id=?""",
-                    (VerificationState.REJECTED.value,
+                    (MemoryKind.SHORT_TERM.value, VerificationState.REJECTED.value,
+                     _iso(datetime.now(timezone.utc)),
+                     f"incident:{feedback.decision_id}"),
+                )
+            else:
+                # A severity correction is not an endorsement. In particular it
+                # must undo a previous VALID feedback's verified long-term state.
+                self.connection.execute(
+                    """UPDATE memory_records SET memory_kind=?, verification_state=?,
+                    updated_at=? WHERE document_id=?""",
+                    (MemoryKind.SHORT_TERM.value, VerificationState.INFERRED.value,
                      _iso(datetime.now(timezone.utc)),
                      f"incident:{feedback.decision_id}"),
                 )
             self.connection.commit()
+            return previous, True
 
     def create_run(
         self, batch_id: str, trace_id: str, config: dict[str, Any] | None = None

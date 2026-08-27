@@ -62,7 +62,8 @@ INCIDENT_TRANSITIONS: dict[IncidentState, set[IncidentState]] = {
         IncidentState.RESOLVED,
     },
     IncidentState.ALERTED: {IncidentState.RESOLVED},
-    IncidentState.SUPPRESSED: {IncidentState.RESOLVED},
+    # A reviewer may correct an accidental rejection and reopen a P0/P1 alert.
+    IncidentState.SUPPRESSED: {IncidentState.ALERT_PENDING, IncidentState.RESOLVED},
     IncidentState.RESOLVED: set(),
 }
 

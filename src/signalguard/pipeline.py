@@ -409,6 +409,9 @@ class SignalGuardPipeline:
     def record_feedback(
         self, decision: AlertDecision, label: FeedbackLabel, comment: str = ""
     ) -> FeedbackEvent:
+        previous = self.store.get_current_feedback(decision.decision_id)
+        if previous and previous.label == label:
+            return previous
         reward = self.policy.reward_for(label, decision.strategy)
         feedback = FeedbackEvent(
             feedback_id=f"feedback-{uuid4().hex[:16]}",
@@ -416,22 +419,45 @@ class SignalGuardPipeline:
             label=label,
             reward=reward,
             comment=comment,
+            strategy=decision.strategy,
+            policy_features=decision.policy_features,
+            supersedes_feedback_id=(previous.feedback_id if previous else ""),
+            revision=(
+                len(self.store.list_feedback_history(decision.decision_id)) + 1
+            ),
             created_at=datetime.now(timezone.utc),
         )
-        self.store.save_feedback(feedback)
-        self.policy.update(decision.strategy, decision.policy_features, reward)
+        stored_previous, changed = self.store.save_feedback(feedback)
+        if not changed:
+            return stored_previous or feedback
+        policy_previous = stored_previous
+        if policy_previous and (
+            not policy_previous.strategy or not policy_previous.policy_features
+        ):
+            # Feedback rows written before the revision schema did not retain
+            # routing features. The incident still has the exact original input.
+            policy_previous = policy_previous.model_copy(update={
+                "strategy": decision.strategy,
+                "policy_features": decision.policy_features,
+            })
+        self.policy.replace_feedback(policy_previous, feedback)
         batch_id = self.store.incident_batch(decision.candidate_id)
         if batch_id:
             current_incident_state = self.store.get_incident_state(decision.candidate_id)
             if label in {FeedbackLabel.FALSE_POSITIVE, FeedbackLabel.DUPLICATE}:
-                target = (
-                    IncidentState.RESOLVED
-                    if current_incident_state == IncidentState.ALERTED
-                    else IncidentState.SUPPRESSED
-                )
-                if current_incident_state != target:
+                if current_incident_state == IncidentState.ALERTED:
                     self.fsm.set_incident(
-                        decision.candidate_id, batch_id, target,
+                        decision.candidate_id, batch_id, IncidentState.RESOLVED,
+                        previous=current_incident_state,
+                        reason=f"human feedback: {label.value}",
+                    )
+                elif current_incident_state in {
+                    IncidentState.HUMAN_REVIEW,
+                    IncidentState.ALERT_PENDING,
+                    IncidentState.DECIDED,
+                }:
+                    self.fsm.set_incident(
+                        decision.candidate_id, batch_id, IncidentState.SUPPRESSED,
                         previous=current_incident_state,
                         reason=f"human feedback: {label.value}",
                     )
@@ -454,12 +480,15 @@ class SignalGuardPipeline:
             elif (
                 label == FeedbackLabel.VALID
                 and decision.requires_human_review
-                and current_incident_state == IncidentState.HUMAN_REVIEW
+                and current_incident_state in {
+                    IncidentState.HUMAN_REVIEW,
+                    IncidentState.SUPPRESSED,
+                }
             ):
                 if decision.severity not in {Severity.P0, Severity.P1}:
                     self.fsm.set_incident(
                         decision.candidate_id, batch_id, IncidentState.SUPPRESSED,
-                        previous=IncidentState.HUMAN_REVIEW,
+                        previous=current_incident_state,
                         reason="human confirmed event; severity does not require instant alert",
                     )
                     candidate = None
@@ -470,7 +499,7 @@ class SignalGuardPipeline:
                 else:
                     self.fsm.set_incident(
                         decision.candidate_id, batch_id, IncidentState.ALERT_PENDING,
-                        previous=IncidentState.HUMAN_REVIEW,
+                        previous=current_incident_state,
                         reason="human approved alert",
                     )
                     approved = decision.model_copy(update={

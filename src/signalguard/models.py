@@ -396,6 +396,10 @@ class FeedbackEvent(BaseModel):
     label: FeedbackLabel
     reward: float
     comment: str = ""
+    strategy: str = ""
+    policy_features: list[float] = Field(default_factory=list)
+    supersedes_feedback_id: str = ""
+    revision: int = Field(default=1, ge=1)
     created_at: datetime = Field(default_factory=utc_now)
 
 

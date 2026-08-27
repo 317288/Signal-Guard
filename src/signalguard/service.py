@@ -81,6 +81,16 @@ class PipelineService:
             return {}
         return self.pipeline.policy.snapshot()
 
+    def current_feedback(self, decision_id: str):
+        if not self.pipeline:
+            return None
+        return self.pipeline.store.get_current_feedback(decision_id)
+
+    def feedback_history(self, decision_id: str):
+        if not self.pipeline:
+            return []
+        return self.pipeline.store.list_feedback_history(decision_id)
+
     def operational_snapshot(self) -> dict:
         if not self.pipeline:
             return {}

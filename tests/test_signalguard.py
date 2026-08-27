@@ -557,10 +557,50 @@ class PipelineTests(TempProject):
         report = service.submit(build_sample_items()[:12], ProductConfig())
         decision = report.decisions[0]
         before = list(service.pipeline.policy.counts)
-        feedback = service.record_feedback(decision, FeedbackLabel.VALID)
-        self.assertGreater(feedback.reward, 0)
+        first = service.record_feedback(decision, FeedbackLabel.VALID)
+        self.assertGreater(first.reward, 0)
         self.assertEqual(sum(service.pipeline.policy.counts), sum(before) + 1)
+
+        # Saving the active label again is fully idempotent: no audit duplicate
+        # and no second LinUCB observation.
+        duplicate = service.record_feedback(decision, FeedbackLabel.VALID)
+        self.assertEqual(duplicate.feedback_id, first.feedback_id)
+        self.assertEqual(len(service.feedback_history(decision.decision_id)), 1)
+        self.assertEqual(sum(service.pipeline.policy.counts), sum(before) + 1)
+
+        # A correction remains in audit history, but only the replacement is
+        # current and only one contribution remains in the policy statistics.
+        corrected = service.record_feedback(
+            decision, FeedbackLabel.FALSE_POSITIVE
+        )
+        self.assertNotEqual(corrected.feedback_id, first.feedback_id)
+        self.assertEqual(corrected.supersedes_feedback_id, first.feedback_id)
+        self.assertEqual(corrected.revision, 2)
+        self.assertEqual(
+            service.current_feedback(decision.decision_id).label,
+            FeedbackLabel.FALSE_POSITIVE,
+        )
+        history = service.feedback_history(decision.decision_id)
+        self.assertEqual(len(history), 2)
+        self.assertEqual(sum(service.pipeline.policy.counts), sum(before) + 1)
+        memory_row = service.pipeline.store.connection.execute(
+            """SELECT memory_kind, verification_state FROM memory_records
+            WHERE document_id=?""",
+            (f"incident:{decision.decision_id}",),
+        ).fetchone()
+        self.assertEqual(memory_row["memory_kind"], "short_term")
+        self.assertEqual(memory_row["verification_state"], "rejected")
         service.close()
+
+        # Restarting rebuilds LinUCB from one active annotation per decision,
+        # so legacy duplicate rewards cannot survive as canonical state.
+        reloaded = PipelineService(settings)
+        self.assertEqual(sum(reloaded.pipeline.policy.counts), sum(before) + 1)
+        self.assertEqual(
+            reloaded.current_feedback(decision.decision_id).label,
+            FeedbackLabel.FALSE_POSITIVE,
+        )
+        reloaded.close()
 
     def test_service_holder_reuses_one_event_loop_thread(self) -> None:
         holder = PipelineServiceHolder()

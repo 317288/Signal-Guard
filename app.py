@@ -288,6 +288,25 @@ with tab_incidents:
                 st.markdown("**原始证据**")
                 for item in pack.raw_evidence:
                     st.code(f"{item.id} | {item.source.value} | {item.text}")
+                st.markdown("**EvidenceAgent 最终历史证据**")
+                if pack.historical_hits:
+                    st.dataframe(
+                        [
+                            {
+                                "document_id": hit.document_id,
+                                "类型": hit.document_type,
+                                "记忆层": hit.memory_kind.value,
+                                "验证状态": hit.verification_state.value,
+                                "RRF融合分": round(hit.score, 4),
+                                "原始证据ID": ", ".join(hit.evidence_ids),
+                                "内容": hit.text,
+                            }
+                            for hit in pack.historical_hits
+                        ],
+                        use_container_width=True,
+                    )
+                else:
+                    st.caption("本次没有命中可用历史证据。")
                 st.markdown("**飞书卡片预览**")
                 st.json(preview)
                 if st.button(
@@ -317,19 +336,64 @@ with tab_feedback:
             "重复事件": FeedbackLabel.DUPLICATE,
             "已解决": FeedbackLabel.RESOLVED,
         }
+        label_text = {value: text for text, value in label_map.items()}
+        choices = list(label_map)
         for decision in report.decisions:
+            current = service.current_feedback(decision.decision_id)
             st.write(
                 f"**{decision.severity.value} · {decision.product}** — "
                 f"{decision.reason[:100]}"
             )
-            columns = st.columns(len(label_map))
-            for column, (text, label) in zip(columns, label_map.items()):
-                if column.button(
-                    text, key=f"{decision.decision_id}-{label.value}"
-                ):
-                    feedback = service.record_feedback(decision, label)
+            if current:
+                st.caption(
+                    f"当前有效反馈：{label_text.get(current.label, current.label.value)}；"
+                    f"修订版 v{current.revision}；奖励 {current.reward:+.1f}"
+                )
+            selected_text = st.selectbox(
+                "选择或更正反馈",
+                choices,
+                index=(
+                    choices.index(label_text[current.label])
+                    if current and current.label in label_text else 0
+                ),
+                key=f"feedback-select-{decision.decision_id}",
+            )
+            if st.button(
+                "保存反馈" if current is None else "保存更正",
+                key=f"feedback-save-{decision.decision_id}",
+            ):
+                selected_label = label_map[selected_text]
+                before_id = current.feedback_id if current else ""
+                feedback = service.record_feedback(decision, selected_label)
+                if feedback.feedback_id == before_id:
+                    st.info("与当前有效反馈相同，未新增记录、未重复计算奖励。")
+                else:
                     st.session_state.feedback_log.append(feedback)
-                    st.success(f"已记录，奖励 {feedback.reward:+.1f}")
+                    action = "已更正" if current else "已记录"
+                    st.success(
+                        f"{action}为“{selected_text}”，"
+                        f"当前奖励 {feedback.reward:+.1f}"
+                    )
+                current = feedback
+            history = service.feedback_history(decision.decision_id)
+            if history:
+                with st.expander(f"反馈审计历史（{len(history)} 条）"):
+                    st.dataframe(
+                        [
+                            {
+                                "当前有效": item.feedback_id == current.feedback_id,
+                                "修订版": item.revision,
+                                "反馈": label_text.get(item.label, item.label.value),
+                                "奖励": item.reward,
+                                "取代的feedback_id": item.supersedes_feedback_id,
+                                "时间": item.created_at,
+                                "feedback_id": item.feedback_id,
+                            }
+                            for item in history
+                        ],
+                        use_container_width=True,
+                    )
+            st.divider()
         st.subheader("当前检索路由状态")
         st.json(service.policy_snapshot())
         if st.session_state.feedback_log:
