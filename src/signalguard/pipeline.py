@@ -15,7 +15,7 @@ from .fsm import WorkflowStateManager
 from .ingestion import deduplicate_items, make_map_batches, make_semantic_chunks
 from .llm_runtime import LLMRuntime
 from .memory import MemoryStore
-from .message_bus import AsyncMessageBus
+from .message_bus import AsyncMessageBus, current_agent_message
 from .models import (
     AgentMessage,
     AgentName,
@@ -94,13 +94,21 @@ class SignalGuardPipeline:
     async def _handle_triage(self, payload):
         if not isinstance(payload, ChunkBatch):
             raise TypeError("TriageAgent only accepts ChunkBatch")
+        envelope = current_agent_message()
         async with self.llm_semaphore:
-            candidates = await asyncio.to_thread(self.triage_agent.run, payload.chunks)
+            candidates = await asyncio.to_thread(
+                self.triage_agent.run,
+                payload.chunks,
+                invocation_id=envelope.message_id if envelope else "",
+                run_trace_id=envelope.trace_id if envelope else "",
+                batch_id=envelope.batch_id if envelope else "",
+            )
         return CandidateBatch(candidates=candidates)
 
     async def _handle_evidence(self, payload):
         if not isinstance(payload, EvidenceRequest):
             raise TypeError("EvidenceAgent only accepts EvidenceRequest")
+        envelope = current_agent_message()
         async with self.llm_semaphore:
             return await asyncio.to_thread(
                 self.evidence_agent.run,
@@ -109,19 +117,31 @@ class SignalGuardPipeline:
                 as_of=payload.as_of,
                 trace_id=payload.trace_id,
                 batch_id=payload.batch_id,
+                invocation_id=envelope.message_id if envelope else "",
+                run_trace_id=envelope.trace_id if envelope else payload.trace_id,
             )
 
     async def _handle_decision(self, payload):
         if not isinstance(payload, EvidencePack):
             raise TypeError("DecisionAgent only accepts EvidencePack")
+        envelope = current_agent_message()
         async with self.llm_semaphore:
-            return await asyncio.to_thread(self.decision_agent.run, payload)
+            return await asyncio.to_thread(
+                self.decision_agent.run,
+                payload,
+                invocation_id=envelope.message_id if envelope else "",
+                run_trace_id=envelope.trace_id if envelope else payload.trace_id,
+                batch_id=envelope.batch_id if envelope else payload.batch_id,
+            )
 
     @staticmethod
     def _merge_candidates(candidates: list[IncidentCandidate]) -> list[IncidentCandidate]:
-        grouped: dict[tuple[str, str, str, str], list[IncidentCandidate]] = {}
+        grouped: dict[tuple[str, object, str, str, str], list[IncidentCandidate]] = {}
         for candidate in candidates:
-            key = (candidate.product, candidate.category, candidate.feature, candidate.symptom)
+            key = (
+                candidate.product, candidate.category, candidate.feature,
+                candidate.symptom, candidate.version,
+            )
             grouped.setdefault(key, []).append(candidate)
         merged: list[IncidentCandidate] = []
         for key, members in grouped.items():
@@ -136,7 +156,10 @@ class SignalGuardPipeline:
                 "first_seen": min(item.first_seen for item in members),
                 "last_seen": max(item.last_seen for item in members),
                 "confidence": min(0.98, max(item.confidence for item in members) + 0.02 * (len(members) - 1)),
-                "summary": f"{key[0]}：{key[2]}出现{key[3]}，共{len(evidence_ids)}条证据",
+                "summary": (
+                    f"{key[0]} {key[4] or '未知版本'}：{key[2]}出现{key[3]}，"
+                    f"共{len(evidence_ids)}条证据"
+                ),
             }))
         return merged
 
@@ -374,7 +397,10 @@ class SignalGuardPipeline:
 
             traces = self.runtime.traces[trace_start:]
             for trace in traces:
-                self.store.save_trace(trace.model_copy(update={"batch_id": batch_id}))
+                self.store.save_trace(trace.model_copy(update={
+                    "batch_id": trace.batch_id or batch_id,
+                    "run_trace_id": trace.run_trace_id or trace_id,
+                }))
             final_state = self.store.get_run_state(batch_id) or RunState.COMPLETED
             return RunReport(
                 batch_id=batch_id,

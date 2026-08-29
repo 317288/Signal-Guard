@@ -30,6 +30,39 @@ class Severity(str, Enum):
     P3 = "P3"
 
 
+class EventType(str, Enum):
+    BUG = "bug"
+    OUTAGE = "outage"
+    PERFORMANCE = "performance"
+    SECURITY = "security"
+    PRIVACY = "privacy"
+    DATA_LOSS = "data_loss"
+    COMPLAINT = "complaint"
+    FEATURE_CHANGE = "feature_change"
+    PRODUCT_RELEASE = "product_release"
+    POLICY_CHANGE = "policy_change"
+    PRICE_CHANGE = "price_change"
+    PROMOTION = "promotion"
+    COMPETITOR_FEATURE = "competitor_feature"
+    COMPETITOR_RELEASE = "competitor_release"
+    COMPETITOR_PRICING = "competitor_pricing"
+    OTHER = "other"
+
+
+class ImpactType(str, Enum):
+    TRANSACTION_BLOCKED = "transaction_blocked"
+    LOGIN_UNAVAILABLE = "login_unavailable"
+    SERVICE_UNAVAILABLE = "service_unavailable"
+    DEGRADED_PERFORMANCE = "degraded_performance"
+    DATA_EXPOSED = "data_exposed"
+    DATA_LOST = "data_lost"
+    FINANCIAL_RISK = "financial_risk"
+    FEATURE_GAP = "feature_gap"
+    USER_DISSATISFACTION = "user_dissatisfaction"
+    NONE = "none"
+    UNKNOWN = "unknown"
+
+
 class AgentName(str, Enum):
     SYSTEM = "system"
     TRIAGE = "triage"
@@ -140,10 +173,13 @@ class ChunkInsight(BaseModel):
     chunk_id: str
     evidence_ids: list[str] = Field(min_length=1)
     product: str
-    event_type: str
+    event_type: EventType
     feature: str
     symptom: str
+    impact: ImpactType = ImpactType.UNKNOWN
     sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
+    is_sarcastic: bool = False
     confidence: float = Field(ge=0, le=1)
     extracted_fact: str
     created_at: datetime
@@ -161,18 +197,13 @@ class ChunkBatch(BaseModel):
 class IncidentCandidate(BaseModel):
     candidate_id: str
     product: str
-    category: Literal[
-        "bug",
-        "complaint",
-        "security",
-        "privacy",
-        "data_loss",
-        "competitor_feature",
-        "other",
-    ]
+    category: EventType
     feature: str
     symptom: str
+    impact: ImpactType = ImpactType.UNKNOWN
     sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
+    is_sarcastic: bool = False
     confidence: float = Field(ge=0, le=1)
     evidence_ids: list[str] = Field(min_length=1)
     occurrence_count: int = Field(ge=1)
@@ -213,6 +244,7 @@ class EvidencePack(BaseModel):
     notes: str = ""
     trace_id: str = ""
     batch_id: str = ""
+    tool_call_ids: list[str] = Field(default_factory=list)
 
 
 class EvidenceRequest(BaseModel):
@@ -237,6 +269,8 @@ class AlertDecision(BaseModel):
     fingerprint: str = ""
     strategy: str = "local_shallow"
     policy_features: list[float] = Field(default_factory=list)
+    invocation_id: str = ""
+    run_trace_id: str = ""
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -334,10 +368,18 @@ class ContextSectionUsage(BaseModel):
     token_count: int = Field(default=0, ge=0)
     max_tokens: int = Field(default=0, ge=0)
     reason: str = ""
+    included_ids: list[str] = Field(default_factory=list)
+    excluded_ids: list[str] = Field(default_factory=list)
 
 
 class ContextManifest(BaseModel):
     trace_id: str = ""
+    invocation_id: str = ""
+    run_trace_id: str = ""
+    message_id: str = ""
+    batch_id: str = ""
+    candidate_id: str = ""
+    agent: AgentName = AgentName.DECISION
     model: str = ""
     context_window: int
     input_budget: int
@@ -345,8 +387,16 @@ class ContextManifest(BaseModel):
     sections: list[ContextSectionUsage]
     included_evidence_ids: list[str] = Field(default_factory=list)
     excluded_evidence_ids: list[str] = Field(default_factory=list)
+    included_memory_ids: list[str] = Field(default_factory=list)
+    excluded_memory_ids: list[str] = Field(default_factory=list)
+    product_knowledge_ids: list[str] = Field(default_factory=list)
+    tool_call_ids: list[str] = Field(default_factory=list)
     truncation_reason: str = ""
     estimated_tokens: int = Field(ge=0)
+    prompt_version: str = ""
+    skill_name: str = ""
+    skill_version: str = ""
+    system_prompt: str = ""
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -414,6 +464,7 @@ class TraceEvent(BaseModel):
     error: str = ""
     batch_id: str = ""
     message_id: str = ""
+    run_trace_id: str = ""
     queue_wait_ms: float = Field(default=0, ge=0)
     reflection_attempts: int = Field(default=0, ge=0)
     prompt_version: str = ""
@@ -455,12 +506,25 @@ class RunReport(BaseModel):
 
 
 class EvaluationResult(BaseModel):
+    suite: str = "golden20"
+    mode: str = "rules"
     total_cases: int
     structured_success_rate: float
     p01_recall: float
     severity_macro_f1: float
     duplicate_block_rate: float
     evidence_trace_rate: float
+    detection_accuracy: float = 0.0
+    category_accuracy: float = 0.0
+    alert_precision: float = 0.0
+    alert_recall: float = 0.0
+    alert_f1: float = 0.0
+    impact_accuracy: float = 0.0
+    sentiment_accuracy: float = 0.0
+    sarcasm_accuracy: float = 0.0
+    conflict_accuracy: float = 0.0
+    agent_metrics: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict)
     elapsed_seconds: float
     details: list[dict[str, Any]] = Field(default_factory=list)
 

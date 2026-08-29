@@ -114,6 +114,11 @@ class PipelineService:
             return []
         return self.pipeline.store.run_transitions(batch_id)
 
+    def audit_chain(self, batch_id: str, candidate_id: str = "") -> dict:
+        if not self.pipeline:
+            return {}
+        return self.pipeline.store.audit_chain(batch_id, candidate_id)
+
     @property
     def identity(self) -> tuple:
         return (

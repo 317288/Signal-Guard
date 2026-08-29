@@ -14,7 +14,7 @@ from pydantic import BaseModel
 import httpx
 from streamlit.testing.v1 import AppTest
 
-from signalguard.agents import apply_hard_rules
+from signalguard.agents import TriageAgent, apply_hard_rules
 from signalguard.config import Settings
 from signalguard.context import ContextCompiler
 from signalguard.evaluation import run_golden_evaluation, run_policy_replay
@@ -26,6 +26,7 @@ from signalguard.ingestion import (
     validate_public_url,
 )
 from signalguard.industrial_evaluation import (
+    build_boundary_matrix,
     run_retrieval_evaluation,
     run_tool_evaluation,
     summarize_agent_traces,
@@ -48,8 +49,11 @@ from signalguard.models import (
     AgentName,
     AlertDecision,
     ChunkBatch,
+    ChunkInsight,
     OutboxEvent,
     EvidencePack,
+    EventType,
+    ImpactType,
     FeedbackLabel,
     IncidentCandidate,
     ProductConfig,
@@ -154,6 +158,41 @@ class IngestionTests(TempProject):
 
 
 class ContextAndMemoryTests(TempProject):
+    def test_event_schema_rejects_free_form_taxonomy(self) -> None:
+        payload = {
+            "chunk_id": "schema",
+            "evidence_ids": ["e1"],
+            "product": "星河App",
+            "event_type": "critical_payment_bug",
+            "feature": "支付",
+            "symptom": "闪退",
+            "impact": "transaction_blocked",
+            "sentiment": "negative",
+            "confidence": 0.9,
+            "extracted_fact": "支付闪退",
+            "created_at": NOW,
+        }
+        with self.assertRaises(Exception):
+            ChunkInsight.model_validate(payload)
+
+    def test_sarcasm_and_version_aware_reduce(self) -> None:
+        items = [
+            RawItem(
+                id=f"version-{version}", product="星河App",
+                source=SourceType.APP_STORE, created_at=NOW,
+                version=version,
+                text="更新得真棒，现在每次付款都闪退，省得花钱了",
+            )
+            for version in ("6.2.0", "6.3.0")
+        ]
+        candidates = TriageAgent._fallback(make_semantic_chunks(items)).candidates
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual({item.version for item in candidates}, {"6.2.0", "6.3.0"})
+        self.assertTrue(all(item.category == EventType.BUG for item in candidates))
+        self.assertTrue(all(item.impact == ImpactType.TRANSACTION_BLOCKED for item in candidates))
+        self.assertTrue(all(item.sentiment == "negative" for item in candidates))
+        self.assertTrue(all(item.is_sarcastic for item in candidates))
+
     def _candidate(self, count: int = 2) -> IncidentCandidate:
         return IncidentCandidate(
             candidate_id="candidate",
@@ -645,6 +684,20 @@ class PipelineTests(TempProject):
         self.assertGreaterEqual(result.structured_success_rate, 0.95)
         self.assertGreaterEqual(result.p01_recall, 0.90)
         self.assertEqual(result.evidence_trace_rate, 1.0)
+        self.assertEqual(result.category_accuracy, 1.0)
+        self.assertEqual(result.alert_f1, 1.0)
+        self.assertEqual(result.impact_accuracy, 1.0)
+        self.assertEqual(result.sentiment_accuracy, 1.0)
+        self.assertEqual(result.sarcasm_accuracy, 1.0)
+        self.assertEqual(result.conflict_accuracy, 1.0)
+
+    def test_evaluation_result_is_versioned_and_persistable(self) -> None:
+        output = self.root / "evaluations"
+        result = run_golden_evaluation(limit=1, persist=True, output_dir=output)
+        self.assertEqual(result.metadata["test_set_version"], "golden20-v2")
+        self.assertIn("git_commit", result.metadata)
+        self.assertIn("prompt_versions", result.metadata)
+        self.assertTrue(Path(result.metadata["result_path"]).exists())
 
     def test_http_ticket_mock_is_independent_and_typed(self) -> None:
         decision = AlertDecision(
@@ -676,6 +729,46 @@ class PipelineTests(TempProject):
 
 
 class IndustrialControlPlaneTests(TempProject):
+    def test_boundary_matrix_covers_context_noise_and_semantic_axes(self) -> None:
+        cases = build_boundary_matrix((1024, 4096), (0.0, 0.9))
+        matrix = [item for item in cases if item.axis == "context_noise_matrix"]
+        self.assertEqual(len(matrix), 4)
+        self.assertEqual({item.context_window for item in matrix}, {1024, 4096})
+        self.assertEqual({item.noise_ratio for item in matrix}, {0.0, 0.9})
+        axes = {item.axis for item in cases}
+        self.assertTrue({"sarcasm", "typo", "evidence_conflict", "security", "privacy", "positive"} <= axes)
+
+    def test_invocation_id_joins_message_context_trace_and_decision(self) -> None:
+        service = PipelineService(self.settings())
+        items = [
+            RawItem(
+                id=f"audit-{index}", product="星河App",
+                source=SourceType.APP_STORE, created_at=NOW,
+                version="6.2.1", text="支付页面闪退，无法付款",
+            )
+            for index in range(2)
+        ]
+        report = service.submit(items, ProductConfig(), batch_id="audit-chain")
+        candidate = report.candidates[0]
+        decision = report.decisions[0]
+        chain = service.audit_chain(report.batch_id, candidate.candidate_id)
+        manifest = chain["context_manifests"][0]
+        invocation_id = manifest["invocation_id"]
+        self.assertEqual(manifest["candidate_id"], candidate.candidate_id)
+        self.assertEqual(manifest["prompt_version"], "decision-v3")
+        self.assertEqual(manifest["skill_name"], "decide_alert_severity")
+        self.assertTrue(manifest["included_evidence_ids"])
+        self.assertEqual(decision.invocation_id, invocation_id)
+        self.assertTrue(any(
+            item["trace_id"] == invocation_id and item["stage"] == "DecisionAgent"
+            for item in chain["model_traces"]
+        ))
+        self.assertTrue(any(
+            item["message_id"] == invocation_id for item in chain["messages"]
+        ))
+        self.assertTrue(chain["retrieval_snapshots"])
+        service.close()
+
     def test_durable_fsm_rejects_invalid_transition(self) -> None:
         store = MemoryStore(self.root / "fsm.db", self.root / "fsm-chroma", "hashing")
         fsm = WorkflowStateManager(store)

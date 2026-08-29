@@ -24,7 +24,7 @@ SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆�
 
 - **FSM**：批次与事件分别有合法状态迁移，非法跳转直接拒绝。
 - **Tools**：`ToolRegistry/ToolExecutor` 统一做参数校验、Agent权限、超时、重试和审计。EvidenceAgent通过工具读取证据和检索记忆，DecisionAgent没有检索或告警工具权限。
-- **Skills**：三个 Agent 分别绑定版本化 SOP，Trace 记录 Skill 名称、版本和 Prompt 版本。
+- **Skills**：三个 Agent 分别绑定版本化 SOP，Trace 与 ContextManifest 都记录 Skill 名称、版本和 Prompt 版本。
 - **人工复核**：`requires_human_review` 的事件不会提前发送；人工确认后才进入 Outbox。
 - **恢复**：原始规范化输入与运行配置持久化，`PipelineService.resume(batch_id)` 可重新执行 `retry_wait` 批次。
 
@@ -41,7 +41,9 @@ SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆�
 - 检索快照：保存向量排名、关键词排名、RRF结果、过滤条件和最终进入上下文的ID。
 - Embedding：`bge-small-zh-v1.5` 构造和编码都显式指定 `device="cpu"`，不占用 Ollama 的 8GB 显存。
 
-上下文由 `ContextCompiler` 按预算编译。评论和网页使用 `UNTRUSTED_EVIDENCE` 标签隔离；每次决策保存 `ContextManifest`，包含各区段Token估算、纳入/排除的证据ID和裁剪原因。长公告切片保存原文 `start_offset/end_offset/content_hash`，保证证据可反查。
+上下文由 `ContextCompiler` 按预算编译。评论和网页使用 `UNTRUSTED_EVIDENCE` 标签隔离；每次决策保存 `ContextManifest`，包含调用ID、运行ID、消息ID、候选事件ID、实际系统提示词、Prompt/Skill版本、各区段Token估算、纳入/排除的证据、记忆、产品知识和Tool调用ID，以及裁剪原因。`AgentMessage → ToolCall/RetrievalSnapshot → ContextManifest → LLM Trace → AlertDecision` 使用同一个 invocation ID 串成完整审计链。长公告切片保存原文 `start_offset/end_offset/content_hash`，保证证据可反查。
+
+事件语义采用强类型枚举，不允许模型自由发明类别。Triage结果除事件类别外，还明确保存业务影响 `impact`、情绪置信度 `sentiment_confidence` 和反讽标记 `is_sarcastic`；Reduce聚合键包含产品、事件类别、功能、症状和版本，避免把不同版本的相似故障错误合并。
 
 ## 1. 前置软件
 
@@ -154,7 +156,9 @@ DecisionAgent输出不符合Pydantic Schema时：
 .\.venv\Scripts\python.exe -m signalguard.evaluation
 ```
 
-黄金集固定20条，覆盖支付/登录故障、竞品更新、反讽、中英文混合、重复事件、提示注入和模糊输入。它使用规则模式做快速工程回归，不代表 Qwen 准确率，也不会被表述为模型成绩。
+黄金集固定20条，覆盖支付/登录故障、竞品功能/发布/价格变化、反讽、中英文混合、错别字、重复事件、证据冲突、安全、隐私、提示注入、正向评论和模糊输入。规则模式用于快速工程回归；网页还提供“完整Qwen黄金20”入口，让同一套案例真正经过三个Agent和本地模型。两种结果会明确标注模式，规则成绩不会被表述为Qwen成绩。
+
+黄金集严格同时检查事件发现、事件类别、影响类型、情绪、反讽、证据冲突、严重度、是否告警和证据ID合法性，并分别输出TriageAgent、EvidenceAgent和DecisionAgent指标。评估结果可持久化到 `data/runtime/evaluations`，保存Git提交号、模型、上下文窗口、Embedding、Prompt/Skill版本、随机种子、耗时和各案例明细。
 
 工业评估：
 
@@ -167,9 +171,12 @@ DecisionAgent输出不符合Pydantic Schema时：
 - Triage/Evidence/Decision 首次结构合法率、反思恢复率、fallback率、失败率、耗时和Token估算；
 - Chroma、FTS5 与 RRF 的 Recall@5、MRR 和检索明细；
 - Tool 合法调用、越权拦截、坏参数拦截与审计记录；
-- Qwen 对明确故障、反讽、Prompt Injection、竞品更新、中英混合和90%噪声的真实边界结果。
+- Qwen 对明确故障、反讽、Prompt Injection、竞品更新、中英混合、错别字、安全、隐私、正向样本、证据冲突和90%噪声的真实边界结果；
+- 参数化 Boundary Matrix 可组合1K～8K上下文窗口与0%～90%噪声，定位模型开始退化的位置。
 
 模型 `fallback` 与传输失败不会计入 LLM 成功率。完整模型边界评估会串行调用本地 Qwen，建议确认 Ollama 在线后单独运行。
+
+网页的事件详情中可展开“完整调用级审计链”，直接查看本次事件对应的消息、Tool调用、检索快照、上下文清单、模型Trace和最终决策，不需要手工拼接多张数据库表。
 
 ## 11. 定时执行
 

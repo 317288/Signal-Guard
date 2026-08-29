@@ -17,6 +17,7 @@ from signalguard.config import Settings
 from signalguard.evaluation import run_golden_evaluation, run_policy_replay
 from signalguard.industrial_evaluation import (
     run_model_boundary_evaluation,
+    run_boundary_matrix_evaluation,
     run_retrieval_evaluation,
     run_tool_evaluation,
     summarize_agent_traces,
@@ -50,9 +51,11 @@ def _init_state() -> None:
         "service": None,
         "feedback_log": [],
         "evaluation": None,
+        "qwen_evaluation": None,
         "retrieval_evaluation": None,
         "tool_evaluation": None,
         "boundary_evaluation": None,
+        "boundary_matrix_evaluation": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -285,6 +288,14 @@ with tab_incidents:
                     f"策略：{decision.strategy}；置信度：{decision.confidence:.2f}；"
                     f"重复概率：{pack.duplicate_probability:.2f}"
                 )
+                st.write(
+                    f"事件类型：{pack.candidate.category.value}；"
+                    f"业务影响：{pack.candidate.impact.value}；"
+                    f"情感：{pack.candidate.sentiment} "
+                    f"({pack.candidate.sentiment_confidence:.2f})；"
+                    f"反讽：{'是' if pack.candidate.is_sarcastic else '否'}；"
+                    f"版本：{pack.candidate.version or '未知'}"
+                )
                 st.markdown("**原始证据**")
                 for item in pack.raw_evidence:
                     st.code(f"{item.id} | {item.source.value} | {item.text}")
@@ -307,6 +318,16 @@ with tab_incidents:
                     )
                 else:
                     st.caption("本次没有命中可用历史证据。")
+                if st.session_state.service is not None:
+                    with st.expander("完整调用级审计链"):
+                        chain = st.session_state.service.audit_chain(
+                            report.batch_id, pack.candidate.candidate_id
+                        )
+                        st.caption(
+                            "AgentMessage → Tool/Retrieval → ContextManifest "
+                            "→ LLM Trace → AlertDecision"
+                        )
+                        st.json(chain, expanded=False)
                 st.markdown("**飞书卡片预览**")
                 st.json(preview)
                 if st.button(
@@ -411,7 +432,7 @@ with tab_eval:
     )
     if st.button("运行黄金集评估"):
         with st.spinner("正在使用规则模式运行隔离评估…"):
-            st.session_state.evaluation = run_golden_evaluation()
+            st.session_state.evaluation = run_golden_evaluation(persist=True)
     evaluation = st.session_state.evaluation
     if evaluation:
         cols = st.columns(5)
@@ -420,7 +441,22 @@ with tab_eval:
         cols[2].metric("Macro-F1", f"{evaluation.severity_macro_f1:.3f}")
         cols[3].metric("重复拦截", f"{evaluation.duplicate_block_rate:.1%}")
         cols[4].metric("证据可追溯", f"{evaluation.evidence_trace_rate:.1%}")
+        st.json(evaluation.agent_metrics, expanded=False)
+        st.caption(f"评估元数据：{evaluation.metadata}")
         st.dataframe(evaluation.details, use_container_width=True)
+    st.warning(
+        "Qwen Golden 20会运行完整 Triage→Evidence→Decision 流水线，"
+        "约60次本地LLM调用，可能需要10分钟以上。"
+    )
+    if st.button("运行Qwen完整Golden 20"):
+        qwen_settings = _settings("ollama", context_window, "", False, "fixed")
+        with st.spinner("正在运行三Agent真实模型黄金集…"):
+            st.session_state.qwen_evaluation = run_golden_evaluation(
+                settings=qwen_settings, llm_mode="ollama", persist=True
+            )
+    if st.session_state.qwen_evaluation:
+        st.markdown("**Qwen 完整流水线指标**")
+        st.json(st.session_state.qwen_evaluation.model_dump(mode="json"))
     if st.button("运行可选LinUCB离线回放"):
         replay = run_policy_replay()
         st.json(replay)
@@ -446,16 +482,38 @@ with tab_eval:
         "真实模型边界测试会串行调用Qwen，规则fallback不会计入模型成功率。"
         "先确认Ollama在线；完整评估可能耗时数分钟。"
     )
-    if st.button("运行6条真实模型边界探针"):
+    if st.button("运行11条真实模型边界探针"):
         boundary_settings = _settings(
             "ollama", context_window, "", False, "fixed"
         )
         with st.spinner("正在测量反讽、注入、噪声和中英混合边界…"):
             st.session_state.boundary_evaluation = run_model_boundary_evaluation(
-                boundary_settings
+                boundary_settings, persist=True
             )
     if st.session_state.boundary_evaluation:
         st.json(st.session_state.boundary_evaluation)
+    st.markdown("**参数化 Boundary Matrix**")
+    matrix_windows = st.multiselect(
+        "Matrix上下文窗口",
+        [1024, 2048, 4096, 6144, 8192],
+        default=[4096, 8192],
+    )
+    matrix_noise = st.multiselect(
+        "Matrix噪声比例",
+        [0.0, 0.25, 0.5, 0.75, 0.9],
+        default=[0.0, 0.5, 0.9],
+    )
+    if st.button("运行选定Boundary Matrix", disabled=not matrix_windows or not matrix_noise):
+        matrix_settings = _settings("ollama", context_window, "", False, "fixed")
+        with st.spinner("正在按窗口与噪声组合串行测量Qwen边界…"):
+            st.session_state.boundary_matrix_evaluation = run_boundary_matrix_evaluation(
+                matrix_settings,
+                context_windows=tuple(matrix_windows),
+                noise_ratios=tuple(matrix_noise),
+                persist=True,
+            )
+    if st.session_state.boundary_matrix_evaluation:
+        st.json(st.session_state.boundary_matrix_evaluation)
     st.markdown(
         """
         **手工故障演练**

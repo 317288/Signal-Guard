@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import traceback
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,15 @@ from .models import (
 )
 
 Handler = Callable[[AgentPayload], Awaitable[AgentPayload]]
+
+_CURRENT_AGENT_MESSAGE: contextvars.ContextVar[AgentMessage | None] = (
+    contextvars.ContextVar("signalguard_current_agent_message", default=None)
+)
+
+
+def current_agent_message() -> AgentMessage | None:
+    """Return the invocation envelope currently handled by this async worker."""
+    return _CURRENT_AGENT_MESSAGE.get()
 
 
 class MessageBusError(RuntimeError):
@@ -154,6 +164,7 @@ class AsyncMessageBus:
         handler = self.handlers[name]
         while True:
             message = await mailbox.get()
+            context_token = _CURRENT_AGENT_MESSAGE.set(message)
             try:
                 result = await handler(message.payload)
                 response_type = {
@@ -208,4 +219,5 @@ class AsyncMessageBus:
                         )
                     )
             finally:
+                _CURRENT_AGENT_MESSAGE.reset(context_token)
                 mailbox.task_done()

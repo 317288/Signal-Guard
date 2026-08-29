@@ -6,6 +6,7 @@ signalguard/.coverage
 signalguard/src/*.egg-info/
 signalguard/**/__pycache__/
 signalguard/data/runtime/
+data/runtime/
 signalguard/data/*.db
 signalguard/data/*.npy
 signalguard/data/*_index.json

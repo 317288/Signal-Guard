@@ -747,6 +747,78 @@ class MemoryStore:
             )
             self.connection.commit()
 
+    def audit_chain(
+        self, batch_id: str, candidate_id: str = ""
+    ) -> dict[str, Any]:
+        """Return the correlated message/tool/retrieval/context/model audit chain."""
+        with self._lock:
+            messages = self.connection.execute(
+                """SELECT payload_json, status FROM agent_messages
+                WHERE batch_id=? ORDER BY created_at""",
+                (batch_id,),
+            ).fetchall()
+            tools = self.connection.execute(
+                """SELECT call_json, result_json FROM tool_calls
+                WHERE batch_id=? ORDER BY created_at""",
+                (batch_id,),
+            ).fetchall()
+            retrievals = self.connection.execute(
+                """SELECT payload_json FROM retrieval_snapshots
+                WHERE batch_id=? ORDER BY created_at""",
+                (batch_id,),
+            ).fetchall()
+            manifests = self.connection.execute(
+                "SELECT payload_json FROM context_manifests ORDER BY id"
+            ).fetchall()
+            traces = self.connection.execute(
+                """SELECT payload_json FROM traces
+                WHERE json_extract(payload_json, '$.batch_id')=? ORDER BY id""",
+                (batch_id,),
+            ).fetchall()
+            decisions = self.connection.execute(
+                """SELECT payload_json FROM incidents
+                WHERE candidate_id=? ORDER BY created_at""",
+                (candidate_id,),
+            ).fetchall() if candidate_id else []
+        manifest_payloads = [json.loads(row["payload_json"]) for row in manifests]
+        manifest_payloads = [
+            item for item in manifest_payloads
+            if item.get("batch_id") == batch_id
+            and (not candidate_id or item.get("candidate_id") == candidate_id)
+        ]
+        invocation_ids = {
+            item.get("invocation_id") for item in manifest_payloads
+            if item.get("invocation_id")
+        }
+        trace_payloads = [json.loads(row["payload_json"]) for row in traces]
+        if candidate_id and invocation_ids:
+            trace_payloads = [
+                item for item in trace_payloads
+                if item.get("trace_id") in invocation_ids
+                or item.get("stage") != "DecisionAgent"
+            ]
+        return {
+            "batch_id": batch_id,
+            "candidate_id": candidate_id,
+            "messages": [
+                {"status": row["status"], **json.loads(row["payload_json"])}
+                for row in messages
+            ],
+            "tool_calls": [
+                {
+                    "call": json.loads(row["call_json"]),
+                    "result": json.loads(row["result_json"]),
+                }
+                for row in tools
+            ],
+            "retrieval_snapshots": [
+                json.loads(row["payload_json"]) for row in retrievals
+            ],
+            "context_manifests": manifest_payloads,
+            "model_traces": trace_payloads,
+            "decisions": [json.loads(row["payload_json"]) for row in decisions],
+        }
+
     def operational_snapshot(self) -> dict[str, Any]:
         """Small SQLite-backed health view suitable for Streamlit and CLI."""
         with self._lock:

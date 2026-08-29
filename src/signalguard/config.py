@@ -31,7 +31,7 @@ class Settings(BaseModel):
     llm_mode: str = Field(default="auto", pattern="^(auto|ollama|rules)$")
     model: str = "qwen2.5:7b-instruct-q4_K_M"
     ollama_base_url: str = "http://127.0.0.1:11434"
-    context_window: int = Field(default=4096, ge=2048, le=32768)
+    context_window: int = Field(default=4096, ge=1024, le=32768)
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     feishu_webhook: str = ""
     allow_real_alerts: bool = False

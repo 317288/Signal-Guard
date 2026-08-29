@@ -180,8 +180,19 @@ class LLMRuntime:
         prompt_version: str = "1.0.0",
         skill_name: str = "",
         skill_version: str = "",
+        invocation_id: str = "",
+        run_trace_id: str = "",
+        batch_id: str = "",
+        message_id: str = "",
+        context_manifest: dict | None = None,
     ) -> T:
-        trace_id = str(uuid4())
+        trace_id = invocation_id or str(uuid4())
+        trace_context = {
+            "batch_id": batch_id,
+            "message_id": message_id or invocation_id,
+            "run_trace_id": run_trace_id,
+            "context_manifest": context_manifest or {},
+        }
         started = time.perf_counter()
         if not self.ollama_health():
             error = (
@@ -202,6 +213,7 @@ class LLMRuntime:
                         skill_name=skill_name,
                         skill_version=skill_version,
                         input_tokens=estimate_tokens(prompt),
+                        **trace_context,
                     )
                 )
                 raise OllamaUnavailableError(error)
@@ -220,6 +232,7 @@ class LLMRuntime:
                     skill_name=skill_name,
                     skill_version=skill_version,
                     input_tokens=estimate_tokens(prompt),
+                    **trace_context,
                 )
             )
             return result
@@ -272,6 +285,7 @@ class LLMRuntime:
                                 skill_version=skill_version,
                                 input_tokens=estimate_tokens(prompt),
                                 output_tokens=estimate_tokens(response),
+                                **trace_context,
                             )
                         )
                         if (
@@ -315,6 +329,7 @@ class LLMRuntime:
                     skill_version=skill_version,
                     input_tokens=estimate_tokens(prompt),
                     output_tokens=estimate_tokens(response),
+                    **trace_context,
                 )
             )
             return result
@@ -340,6 +355,7 @@ class LLMRuntime:
                         skill_name=skill_name,
                         skill_version=skill_version,
                         input_tokens=estimate_tokens(prompt),
+                        **trace_context,
                     )
                 )
                 raise OllamaUnavailableError(error) from exc
@@ -358,6 +374,7 @@ class LLMRuntime:
                     skill_name=skill_name,
                     skill_version=skill_version,
                     input_tokens=estimate_tokens(prompt),
+                    **trace_context,
                 )
             )
             return result
