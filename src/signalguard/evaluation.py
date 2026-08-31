@@ -14,6 +14,7 @@ from .memory import MemoryStore
 from .models import (
     EvaluationResult,
     EvidencePack,
+    SymptomType,
     IncidentCandidate,
     ProductConfig,
     Severity,
@@ -44,7 +45,7 @@ def evaluation_metadata(settings: Settings, suite: str) -> dict:
         "embedding_model": settings.embedding_model,
         "policy_mode": settings.policy_mode,
         "prompt_versions": {
-            "triage": "triage-v2",
+            "triage": "triage-v3",
             "evidence": "evidence-v2",
             "decision": "decision-v3",
         },
@@ -345,7 +346,7 @@ def run_policy_replay(epochs: int = 30) -> dict[str, float | int | list[int]]:
             product="星河App",
             category="bug",
             feature=feature,
-            symptom="测试事件",
+            symptom=SymptomType.USER_FEEDBACK,
             sentiment="negative" if negative else "neutral",
             confidence=confidence,
             evidence_ids=[f"evidence-{name}"],

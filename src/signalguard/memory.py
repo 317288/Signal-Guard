@@ -784,7 +784,10 @@ class MemoryStore:
         manifest_payloads = [
             item for item in manifest_payloads
             if item.get("batch_id") == batch_id
-            and (not candidate_id or item.get("candidate_id") == candidate_id)
+            and (
+                not candidate_id
+                or item.get("candidate_id") in {"", candidate_id}
+            )
         ]
         invocation_ids = {
             item.get("invocation_id") for item in manifest_payloads
@@ -996,7 +999,15 @@ class MemoryStore:
         batch_id: str = "",
     ) -> list[MemoryHit]:
         search_limit = max(20, top_k * 4)
-        vector_ids = self.chroma.search(query, product, search_limit)
+        vector_error = ""
+        try:
+            vector_ids = self.chroma.search(query, product, search_limit)
+        except Exception as exc:
+            # Chroma/HNSW may be briefly unavailable during a Windows file or
+            # segment transition. Keyword retrieval remains an independent,
+            # auditable fallback instead of failing the whole Agent pipeline.
+            vector_ids = []
+            vector_error = f"{type(exc).__name__}: {exc}"[:1000]
         keyword_ids = self._keyword_ranks(query, product, search_limit)
         vector_ranks = {identifier: rank for rank, identifier in enumerate(vector_ids, 1)}
         keyword_ranks = {identifier: rank for rank, identifier in enumerate(keyword_ids, 1)}
@@ -1065,7 +1076,12 @@ class MemoryStore:
             keyword_ranking=keyword_ids,
             fused_ranking=[item.document_id for item in fused],
             selected_ids=[item.document_id for item in selected],
-            filters={"product": product, "as_of": _iso(as_of) if as_of else None},
+            filters={
+                "product": product,
+                "as_of": _iso(as_of) if as_of else None,
+                "vector_status": "failed" if vector_error else "ok",
+                "vector_error": vector_error,
+            },
         ))
         return selected
 

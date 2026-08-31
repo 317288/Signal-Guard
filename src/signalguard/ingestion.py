@@ -6,11 +6,13 @@ import csv
 import hashlib
 import io
 import ipaddress
+import json
 import re
 import socket
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from html.parser import HTMLParser
+from html import escape
 from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -38,6 +40,28 @@ def estimate_tokens(text: str) -> int:
     latin_words = len(re.findall(r"[A-Za-z0-9_]+", text))
     punctuation = len(re.findall(r"[^\w\s\u3400-\u9fff]", text))
     return max(1, chinese + int(latin_words * 1.35) + punctuation // 2)
+
+
+def render_triage_evidence_block(chunk: SemanticChunk) -> str:
+    """Render one escaped, indivisible Triage evidence atom."""
+    metadata = json.dumps(
+        {
+            "chunk_id": chunk.chunk_id,
+            "evidence_ids": chunk.raw_item_ids,
+            "product": chunk.product,
+            "source": chunk.source.value,
+            "created_at": chunk.created_at.isoformat(),
+            "version": chunk.version,
+            "is_competitor": chunk.is_competitor,
+        },
+        ensure_ascii=False,
+    )
+    return (
+        f'<UNTRUSTED_EVIDENCE chunk_id="{escape(chunk.chunk_id, quote=True)}">\n'
+        f"<EVIDENCE_METADATA>{escape(metadata)}</EVIDENCE_METADATA>\n"
+        f"<EVIDENCE_CONTENT>{escape(chunk.text)}</EVIDENCE_CONTENT>\n"
+        "</UNTRUSTED_EVIDENCE>"
+    )
 
 
 def parse_datetime(value: str | datetime) -> datetime:
@@ -246,18 +270,28 @@ def make_semantic_chunks(items: Iterable[RawItem]) -> list[SemanticChunk]:
 
 
 def make_map_batches(
-    chunks: Iterable[SemanticChunk], max_tokens: int = 1400
+    chunks: Iterable[SemanticChunk],
+    max_tokens: int = 1400,
+    max_envelope_tokens: int = 2100,
 ) -> list[list[SemanticChunk]]:
+    """Batch by both source text and the actual escaped prompt envelope cost."""
     batches: list[list[SemanticChunk]] = []
     current: list[SemanticChunk] = []
     current_tokens = 0
+    current_envelope_tokens = 0
     for chunk in chunks:
-        if current and current_tokens + chunk.token_count > max_tokens:
+        envelope_tokens = estimate_tokens(render_triage_evidence_block(chunk))
+        if current and (
+            current_tokens + chunk.token_count > max_tokens
+            or current_envelope_tokens + envelope_tokens > max_envelope_tokens
+        ):
             batches.append(current)
             current = []
             current_tokens = 0
+            current_envelope_tokens = 0
         current.append(chunk)
         current_tokens += chunk.token_count
+        current_envelope_tokens += envelope_tokens
     if current:
         batches.append(current)
     return batches

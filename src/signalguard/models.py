@@ -63,6 +63,137 @@ class ImpactType(str, Enum):
     UNKNOWN = "unknown"
 
 
+class FeatureType(str, Enum):
+    """Canonical product areas used by Map output and deterministic Reduce keys."""
+
+    PAYMENT = "支付"
+    LOGIN = "登录"
+    DATA = "数据"
+    PRIVACY = "隐私"
+    PERFORMANCE = "性能"
+    MESSAGING = "消息"
+    SEARCH = "搜索"
+    ACCOUNT = "账号"
+    UI = "界面"
+    MEMBERSHIP = "会员"
+    COLLABORATION = "协作"
+    AI_ASSISTANT = "AI助手"
+    PRICING = "定价"
+    PRODUCT_EXPERIENCE = "产品体验"
+    OTHER = "其他"
+
+
+class SymptomType(str, Enum):
+    """Canonical symptoms; aliases such as 付款/支付 and 卡死/卡顿 collapse here."""
+
+    CRASH = "闪退"
+    UNAVAILABLE = "不可用"
+    DATA_LOSS = "数据丢失"
+    EXPOSURE_RISK = "泄露风险"
+    LAG = "卡顿"
+    ABNORMAL_CHARGE = "异常收费"
+    FEATURE_UPDATE = "功能更新"
+    VISUAL_ISSUE = "视觉问题"
+    NOTIFICATION_DELAY = "延迟"
+    SEARCH_INACCURATE = "结果不准确"
+    USER_FEEDBACK = "用户反馈"
+    OTHER = "其他"
+
+
+FEATURE_ALIASES: dict[str, FeatureType] = {
+    "支付": FeatureType.PAYMENT,
+    "付款": FeatureType.PAYMENT,
+    "收银台": FeatureType.PAYMENT,
+    "payment": FeatureType.PAYMENT,
+    "checkout": FeatureType.PAYMENT,
+    "登录": FeatureType.LOGIN,
+    "登陆": FeatureType.LOGIN,
+    "验证码": FeatureType.LOGIN,
+    "login": FeatureType.LOGIN,
+    "sign in": FeatureType.LOGIN,
+    "数据": FeatureType.DATA,
+    "隐私": FeatureType.PRIVACY,
+    "privacy": FeatureType.PRIVACY,
+    "性能": FeatureType.PERFORMANCE,
+    "消息": FeatureType.MESSAGING,
+    "通知": FeatureType.MESSAGING,
+    "推送": FeatureType.MESSAGING,
+    "搜索": FeatureType.SEARCH,
+    "检索": FeatureType.SEARCH,
+    "账号": FeatureType.ACCOUNT,
+    "账户": FeatureType.ACCOUNT,
+    "界面": FeatureType.UI,
+    "ui": FeatureType.UI,
+    "图标": FeatureType.UI,
+    "颜色": FeatureType.UI,
+    "字体": FeatureType.UI,
+    "会员": FeatureType.MEMBERSHIP,
+    "协作": FeatureType.COLLABORATION,
+    "ai助手": FeatureType.AI_ASSISTANT,
+    "ai客服": FeatureType.AI_ASSISTANT,
+    "定价": FeatureType.PRICING,
+    "价格": FeatureType.PRICING,
+    "产品体验": FeatureType.PRODUCT_EXPERIENCE,
+    "其他": FeatureType.OTHER,
+}
+
+SYMPTOM_ALIASES: dict[str, SymptomType] = {
+    "闪退": SymptomType.CRASH,
+    "崩溃": SymptomType.CRASH,
+    "崩了": SymptomType.CRASH,
+    "秒退": SymptomType.CRASH,
+    "crash": SymptomType.CRASH,
+    "不可用": SymptomType.UNAVAILABLE,
+    "打不开": SymptomType.UNAVAILABLE,
+    "无法使用": SymptomType.UNAVAILABLE,
+    "失败": SymptomType.UNAVAILABLE,
+    "失效": SymptomType.UNAVAILABLE,
+    "down": SymptomType.UNAVAILABLE,
+    "数据丢失": SymptomType.DATA_LOSS,
+    "记录丢失": SymptomType.DATA_LOSS,
+    "泄露风险": SymptomType.EXPOSURE_RISK,
+    "泄露": SymptomType.EXPOSURE_RISK,
+    "暴露": SymptomType.EXPOSURE_RISK,
+    "越权": SymptomType.EXPOSURE_RISK,
+    "卡顿": SymptomType.LAG,
+    "卡死": SymptomType.LAG,
+    "很慢": SymptomType.LAG,
+    "无响应": SymptomType.LAG,
+    "lag": SymptomType.LAG,
+    "slow": SymptomType.LAG,
+    "异常收费": SymptomType.ABNORMAL_CHARGE,
+    "扣费": SymptomType.ABNORMAL_CHARGE,
+    "退款": SymptomType.ABNORMAL_CHARGE,
+    "功能更新": SymptomType.FEATURE_UPDATE,
+    "功能上线": SymptomType.FEATURE_UPDATE,
+    "发布": SymptomType.FEATURE_UPDATE,
+    "新增": SymptomType.FEATURE_UPDATE,
+    "视觉问题": SymptomType.VISUAL_ISSUE,
+    "颜色不好看": SymptomType.VISUAL_ISSUE,
+    "图标不好看": SymptomType.VISUAL_ISSUE,
+    "延迟": SymptomType.NOTIFICATION_DELAY,
+    "通知延迟": SymptomType.NOTIFICATION_DELAY,
+    "结果不准确": SymptomType.SEARCH_INACCURATE,
+    "不准确": SymptomType.SEARCH_INACCURATE,
+    "用户反馈": SymptomType.USER_FEEDBACK,
+    "其他": SymptomType.OTHER,
+}
+
+
+def _canonical_enum(value: object, aliases: dict[str, Enum]) -> object:
+    if not isinstance(value, str):
+        return value
+    normalized = " ".join(value.strip().lower().split())
+    if normalized in aliases:
+        return aliases[normalized]
+    # Prefer the longest contained alias so "支付页面" does not remain a new key.
+    matches = [
+        (alias, member) for alias, member in aliases.items()
+        if len(alias) >= 2 and alias in normalized
+    ]
+    return max(matches, key=lambda item: len(item[0]))[1] if matches else value
+
+
 class AgentName(str, Enum):
     SYSTEM = "system"
     TRIAGE = "triage"
@@ -174,8 +305,8 @@ class ChunkInsight(BaseModel):
     evidence_ids: list[str] = Field(min_length=1)
     product: str
     event_type: EventType
-    feature: str
-    symptom: str
+    feature: FeatureType
+    symptom: SymptomType
     impact: ImpactType = ImpactType.UNKNOWN
     sentiment: Literal["negative", "neutral", "positive", "mixed"]
     sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
@@ -184,6 +315,16 @@ class ChunkInsight(BaseModel):
     extracted_fact: str
     created_at: datetime
     version: str = ""
+
+    @field_validator("feature", mode="before")
+    @classmethod
+    def canonicalize_feature(cls, value: object) -> object:
+        return _canonical_enum(value, FEATURE_ALIASES)
+
+    @field_validator("symptom", mode="before")
+    @classmethod
+    def canonicalize_symptom(cls, value: object) -> object:
+        return _canonical_enum(value, SYMPTOM_ALIASES)
 
 
 class ChunkInsightBatch(BaseModel):
@@ -198,8 +339,8 @@ class IncidentCandidate(BaseModel):
     candidate_id: str
     product: str
     category: EventType
-    feature: str
-    symptom: str
+    feature: FeatureType
+    symptom: SymptomType
     impact: ImpactType = ImpactType.UNKNOWN
     sentiment: Literal["negative", "neutral", "positive", "mixed"]
     sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
@@ -212,9 +353,22 @@ class IncidentCandidate(BaseModel):
     version: str = ""
     summary: str
 
+    @field_validator("feature", mode="before")
+    @classmethod
+    def canonicalize_feature(cls, value: object) -> object:
+        return _canonical_enum(value, FEATURE_ALIASES)
+
+    @field_validator("symptom", mode="before")
+    @classmethod
+    def canonicalize_symptom(cls, value: object) -> object:
+        return _canonical_enum(value, SYMPTOM_ALIASES)
+
 
 class CandidateBatch(BaseModel):
     candidates: list[IncidentCandidate]
+    input_insight_count: int = Field(default=0, ge=0)
+    filtered_candidate_count: int = Field(default=0, ge=0)
+    gate_reasons: dict[str, int] = Field(default_factory=dict)
 
 
 class MemoryHit(BaseModel):

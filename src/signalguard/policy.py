@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from .memory import MemoryStore
-from .models import EvidencePack, FeedbackLabel, IncidentCandidate
+from .models import EvidencePack, FeatureType, FeedbackLabel, IncidentCandidate
 
 
 ACTIONS = ("local_shallow", "local_deep", "cloud_or_manual")
@@ -142,7 +142,12 @@ class LinUCBPolicy:
         similarity = pack.duplicate_probability
         conflict = 1.0 if pack.has_conflict else 0.0
         confidence = candidate.confidence
-        core = 1.0 if candidate.feature in {"支付", "登录", "数据", "隐私"} else 0.0
+        core = 1.0 if candidate.feature in {
+            FeatureType.PAYMENT,
+            FeatureType.LOGIN,
+            FeatureType.DATA,
+            FeatureType.PRIVACY,
+        } else 0.0
         return [
             negative,
             volume,

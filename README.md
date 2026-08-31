@@ -41,9 +41,9 @@ SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆�
 - 检索快照：保存向量排名、关键词排名、RRF结果、过滤条件和最终进入上下文的ID。
 - Embedding：`bge-small-zh-v1.5` 构造和编码都显式指定 `device="cpu"`，不占用 Ollama 的 8GB 显存。
 
-上下文由 `ContextCompiler` 按预算编译。评论和网页使用 `UNTRUSTED_EVIDENCE` 标签隔离；每次决策保存 `ContextManifest`，包含调用ID、运行ID、消息ID、候选事件ID、实际系统提示词、Prompt/Skill版本、各区段Token估算、纳入/排除的证据、记忆、产品知识和Tool调用ID，以及裁剪原因。`AgentMessage → ToolCall/RetrievalSnapshot → ContextManifest → LLM Trace → AlertDecision` 使用同一个 invocation ID 串成完整审计链。长公告切片保存原文 `start_offset/end_offset/content_hash`，保证证据可反查。
+上下文由 `ContextCompiler` 按预算编译。Triage和Decision都会保存`ContextManifest`。Triage把转义后的评论和网页放入完整的`UNTRUSTED_EVIDENCE`原子块，单个证据块只会整体纳入或排除；若Map批次超出预算，批次会明确失败而不是静默丢弃证据。清单包含调用ID、运行ID、消息ID、候选事件ID、实际系统提示词、Prompt/Skill版本、各区段Token估算、纳入/排除的证据、记忆、产品知识和Tool调用ID，以及裁剪原因。`AgentMessage → ToolCall/RetrievalSnapshot → ContextManifest → LLM Trace → AlertDecision` 使用同一个 invocation ID 串成完整审计链。长公告切片保存原文 `start_offset/end_offset/content_hash`，保证证据可反查。
 
-事件语义采用强类型枚举，不允许模型自由发明类别。Triage结果除事件类别外，还明确保存业务影响 `impact`、情绪置信度 `sentiment_confidence` 和反讽标记 `is_sarcastic`；Reduce聚合键包含产品、事件类别、功能、症状和版本，避免把不同版本的相似故障错误合并。
+事件语义采用强类型枚举，不允许模型自由发明类别、功能或症状；别名会在Pydantic入模前确定性归一化，例如“付款→支付”“卡死→卡顿”。Triage结果除事件类别外，还明确保存业务影响 `impact`、情绪置信度 `sentiment_confidence` 和反讽标记 `is_sarcastic`；Reduce聚合键包含产品、事件类别、规范化功能、规范化症状和版本。Reduce后的Candidate Gate会过滤无事实、纯正向、低价值单例和不足三条的普通体验投诉，并在`TriageReduce` Trace中记录过滤原因；安全、隐私、数据丢失、明确故障和竞品事件仍可单条进入EvidenceAgent。
 
 ## 1. 前置软件
 

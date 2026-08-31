@@ -34,6 +34,7 @@ from .models import (
     RawItem,
     RunReport,
     RunState,
+    TraceEvent,
 )
 from .policy import FixedRoutingPolicy, LinUCBPolicy
 from .tools import build_default_tooling
@@ -50,7 +51,11 @@ class SignalGuardPipeline:
         self.runtime = LLMRuntime(self.settings)
         self.tool_registry, self.tool_executor = build_default_tooling(self.store)
         self.fsm = WorkflowStateManager(self.store)
-        self.triage_agent = TriageAgent(self.runtime)
+        self.triage_agent = TriageAgent(
+            self.runtime,
+            ContextCompiler(self.settings.context_window),
+            self.store,
+        )
         self.evidence_agent = EvidenceAgent(
             self.runtime, self.store, tool_executor=self.tool_executor
         )
@@ -157,7 +162,8 @@ class SignalGuardPipeline:
                 "last_seen": max(item.last_seen for item in members),
                 "confidence": min(0.98, max(item.confidence for item in members) + 0.02 * (len(members) - 1)),
                 "summary": (
-                    f"{key[0]} {key[4] or '未知版本'}：{key[2]}出现{key[3]}，"
+                    f"{key[0]} {key[4] or '未知版本'}："
+                    f"{key[2].value}出现{key[3].value}，"
                     f"共{len(evidence_ids)}条证据"
                 ),
             }))
@@ -341,12 +347,43 @@ class SignalGuardPipeline:
                 for batch in make_map_batches(chunks)
             ]
             triage_results = await asyncio.gather(*triage_requests) if triage_requests else []
-            candidates = self._merge_candidates([
+            partial_candidates = [
                 candidate
                 for result in triage_results
                 if isinstance(result, CandidateBatch)
                 for candidate in result.candidates
-            ])
+            ]
+            merged_candidates = self._merge_candidates(partial_candidates)
+            gated = TriageAgent.gate_candidates(
+                merged_candidates,
+                input_insight_count=sum(
+                    candidate.occurrence_count for candidate in partial_candidates
+                ),
+            )
+            candidates = gated.candidates
+            self.runtime.traces.append(TraceEvent(
+                trace_id=trace_id,
+                stage="TriageReduce",
+                status="completed",
+                input_summary=(
+                    f"{len(partial_candidates)} partial candidates from "
+                    f"{len(triage_results)} map batches"
+                ),
+                output_json={
+                    "partial_candidates": len(partial_candidates),
+                    "merged_candidates": len(merged_candidates),
+                    "accepted_candidates": len(candidates),
+                    "filtered_candidates": gated.filtered_candidate_count,
+                    "gate_reasons": gated.gate_reasons,
+                },
+                duration_ms=0,
+                model="deterministic-python",
+                batch_id=batch_id,
+                run_trace_id=trace_id,
+                prompt_version="triage-reduce-v1",
+                skill_name="triage_incident",
+                skill_version="1.0.0",
+            ))
 
             self.fsm.transition(batch_id, RunState.EVIDENCE_SEARCHING)
             evidence_results = await asyncio.gather(*[

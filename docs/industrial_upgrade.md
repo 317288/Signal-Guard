@@ -10,7 +10,7 @@
 | Skill SOP | `skills.py` 的三个版本化 Skill，Trace 记录名称和版本 |
 | 分层记忆 | `memory_records` 的 kind/verification，人工反馈升级长期记忆 |
 | 混合检索 | Chroma + FTS5/中文 LIKE 降级 + RRF + 检索快照 |
-| 上下文工程 | ChunkInsight Map/确定性 Reduce、offset/hash、ContextManifest、注入隔离 |
+| 上下文工程 | ChunkInsight Map、Feature/Symptom枚举归一化、Candidate Gate、确定性 Reduce、offset/hash、Triage/Decision ContextManifest、转义后的原子证据块与注入后置门禁 |
 | 模型边界 | `industrial_evaluation.py` 的六类真实 Qwen 探针 |
 | Agent 性能评估 | 分阶段 Trace、检索/Tool 指标与检索分支消融 |
 
