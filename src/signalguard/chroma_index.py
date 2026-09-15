@@ -77,6 +77,7 @@ class ChromaIndex:
     def __init__(self, path: Path, embedder: CPUEmbedder):
         import chromadb
 
+        self.path = path.resolve()
         path.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
         self.client = chromadb.PersistentClient(path=str(path))
@@ -151,11 +152,13 @@ class ChromaIndex:
             ids=[identifier],
             documents=[text],
             embeddings=self.embedder.encode([text]),
-            metadatas=[{
-                "canonical_id": identifier,
-                "product": product,
-                "knowledge_type": knowledge_type,
-            }],
+            metadatas=[
+                {
+                    "canonical_id": identifier,
+                    "product": product,
+                    "knowledge_type": knowledge_type,
+                }
+            ],
         )
 
     def search(self, query: str, product: str, top_k: int) -> list[str]:

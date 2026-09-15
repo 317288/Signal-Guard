@@ -9,12 +9,15 @@ from dataclasses import dataclass, field
 
 from .config import Settings
 from .models import AlertDecision, FeedbackLabel, ProductConfig, RawItem, RunReport
-from .pipeline import SignalGuardPipeline
+from .durable_pipeline import SignalGuardPipeline
+from .durability import RuntimeLock, GpuSampler
 
 
 class PipelineService:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.owner = RuntimeLock(settings.db_path.with_suffix(".owner.lock")).acquire()
+        self.sampler = None
         self.loop = asyncio.new_event_loop()
         self.thread = threading.Thread(
             target=self._thread_main,
@@ -28,29 +31,43 @@ class PipelineService:
         if not self.ready.wait(timeout=120):
             raise TimeoutError("SignalGuard background event loop did not start")
         if self.startup_error:
-            raise RuntimeError("SignalGuard background service failed") from self.startup_error
+            raise RuntimeError(
+                "SignalGuard background service failed"
+            ) from self.startup_error
 
     def _thread_main(self) -> None:
         asyncio.set_event_loop(self.loop)
         try:
             self.pipeline = SignalGuardPipeline(self.settings)
             self.loop.run_until_complete(self.pipeline.start())
+            self.sampler = GpuSampler(self.pipeline.journal)
+            self.sampler.start()
+            self.recovery = self.loop.create_task(self.pipeline.recover())
         except BaseException as exc:
             self.startup_error = exc
+            self.owner.close()
             self.ready.set()
             return
         self.ready.set()
         self.loop.run_forever()
 
     def submit(
-        self, items: list[RawItem], config: ProductConfig, *, batch_id: str | None = None
+        self,
+        items: list[RawItem],
+        config: ProductConfig,
+        *,
+        batch_id: str | None = None,
     ) -> RunReport:
         if not self.pipeline or not self.thread.is_alive():
             raise RuntimeError("SignalGuard background service is not running")
         future: Future[RunReport] = asyncio.run_coroutine_threadsafe(
             self.pipeline.run_async(items, config, batch_id=batch_id), self.loop
         )
-        return future.result(timeout=self.settings.agent_timeout_seconds * 4)
+        try:
+            return future.result(timeout=self.settings.agent_timeout_seconds * 20)
+        except TimeoutError:
+            future.cancel()
+            raise
 
     def record_feedback(
         self, decision: AlertDecision, label: FeedbackLabel, comment: str = ""
@@ -59,14 +76,29 @@ class PipelineService:
             raise RuntimeError("SignalGuard background service is not running")
 
         async def call():
-            return self.pipeline.record_feedback(decision, label, comment)
+            event = self.pipeline.record_feedback(decision, label, comment)
+            # Approval transaction has committed before any external HTTP call.
+            if self.settings.allow_real_alerts and self.settings.feishu_webhook:
+                await asyncio.to_thread(self.pipeline.notifier.dispatch_pending)
+            return event
 
-        return asyncio.run_coroutine_threadsafe(call(), self.loop).result(timeout=30)
+        return asyncio.run_coroutine_threadsafe(call(), self.loop).result(timeout=120)
 
     def recoverable_runs(self) -> list[dict]:
         if not self.pipeline:
             return []
-        return self.pipeline.fsm.recoverable()
+        rows = self.pipeline.fsm.recoverable()
+        for row in rows:
+            saved = self.pipeline.journal.db.execute(
+                "SELECT recovery_status FROM run_snapshots WHERE run_id=?",
+                (row["batch_id"],),
+            ).fetchone()
+            row["checkpoint_recovery_status"] = (
+                saved[0]
+                if saved
+                else "blocked_version: legacy run has no immutable checkpoints"
+            )
+        return rows
 
     def resume(self, batch_id: str) -> RunReport:
         if not self.pipeline or not self.thread.is_alive():
@@ -97,6 +129,13 @@ class PipelineService:
 
         async def collect() -> dict:
             snapshot = self.pipeline.store.operational_snapshot()
+            snapshot["performance"] = self.pipeline.journal.metrics()
+            snapshot["collections"] = [
+                dict(row)
+                for row in self.pipeline.journal.db.execute(
+                    "SELECT * FROM collection_runs ORDER BY id DESC LIMIT 20"
+                )
+            ]
             snapshot["queues"] = {
                 "ingress": self.pipeline.bus.ingress.qsize(),
                 "dead_letters": self.pipeline.bus.dead_letters.qsize(),
@@ -139,15 +178,21 @@ class PipelineService:
 
     def close(self) -> None:
         if not self.thread.is_alive():
+            self.owner.close()
             return
         if self.pipeline:
             try:
+                if not self.recovery.done():
+                    self.loop.call_soon_threadsafe(self.recovery.cancel)
+                if self.sampler:
+                    self.sampler.close()
                 asyncio.run_coroutine_threadsafe(
                     self.pipeline.shutdown(), self.loop
                 ).result(timeout=30)
             finally:
                 self.loop.call_soon_threadsafe(self.loop.stop)
                 self.thread.join(timeout=30)
+                self.owner.close()
 
 
 @dataclass
@@ -159,12 +204,19 @@ class PipelineServiceHolder:
 
     def get(self, settings: Settings) -> PipelineService:
         desired = (
-            str(settings.db_path.resolve()), str(settings.chroma_path.resolve()),
-            settings.model, settings.llm_mode, settings.ollama_base_url,
-            settings.context_window, settings.embedding_model, settings.policy_mode,
-            settings.queue_maxsize, settings.agent_timeout_seconds,
+            str(settings.db_path.resolve()),
+            str(settings.chroma_path.resolve()),
+            settings.model,
+            settings.llm_mode,
+            settings.ollama_base_url,
+            settings.context_window,
+            settings.embedding_model,
+            settings.policy_mode,
+            settings.queue_maxsize,
+            settings.agent_timeout_seconds,
             settings.message_max_retries,
-            settings.feishu_webhook, settings.allow_real_alerts,
+            settings.feishu_webhook,
+            settings.allow_real_alerts,
         )
         with self.lock:
             if self.service is not None and self.service.identity != desired:

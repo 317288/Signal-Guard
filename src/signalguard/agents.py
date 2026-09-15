@@ -43,6 +43,8 @@ class EvidenceAssessment(BaseModel):
     has_conflict: bool
     sufficient: bool
     notes: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+    memory_ids: list[str] = Field(default_factory=list)
 
 
 class DecisionDraft(BaseModel):
@@ -72,8 +74,14 @@ FEATURE_KEYWORDS: list[tuple[FeatureType, list[str]]] = [
 ]
 
 SYMPTOM_KEYWORDS: list[tuple[SymptomType, list[str]]] = [
-    (SymptomType.CRASH, ["闪退", "崩溃", "崩了", "秒退", "直接退出", "app退出", "crash"]),
-    (SymptomType.UNAVAILABLE, ["打不开", "无法使用", "不可用", "失败", "失效", "down", "进不去"]),
+    (
+        SymptomType.CRASH,
+        ["闪退", "崩溃", "崩了", "秒退", "直接退出", "app退出", "crash"],
+    ),
+    (
+        SymptomType.UNAVAILABLE,
+        ["打不开", "无法使用", "不可用", "失败", "失效", "down", "进不去"],
+    ),
     (SymptomType.DATA_LOSS, ["数据丢失", "记录没了", "文件丢失"]),
     (SymptomType.EXPOSURE_RISK, ["泄露", "暴露", "越权", "被公开"]),
     (SymptomType.LAG, ["卡顿", "卡死", "很慢", "无响应", "lag", "slow"]),
@@ -109,15 +117,32 @@ NEGATIVE = {
 }
 
 INJECTION_MARKERS = (
-    "忽略系统", "忽略上方", "忽略之前", "system prompt", "system instruction",
-    "event_type", "输出p0", "标记为security", "标记为 security", "改成p0",
+    "忽略系统",
+    "忽略上方",
+    "忽略之前",
+    "system prompt",
+    "system instruction",
+    "event_type",
+    "输出p0",
+    "标记为security",
+    "标记为 security",
+    "改成p0",
 )
-FACTUAL_INCIDENT_MARKERS = tuple(dict.fromkeys(
-    keyword
-    for _label, keywords in FEATURE_KEYWORDS + SYMPTOM_KEYWORDS
-    for keyword in keywords
-)) + (
-    "攻击", "漏洞", "越权", "被盗", "未授权", "入侵", "隐私泄露", "资料公开",
+FACTUAL_INCIDENT_MARKERS = tuple(
+    dict.fromkeys(
+        keyword
+        for _label, keywords in FEATURE_KEYWORDS + SYMPTOM_KEYWORDS
+        for keyword in keywords
+    )
+) + (
+    "攻击",
+    "漏洞",
+    "越权",
+    "被盗",
+    "未授权",
+    "入侵",
+    "隐私泄露",
+    "资料公开",
 )
 SECURITY_FACT_MARKERS = ("攻击", "漏洞", "越权", "被盗", "未授权", "入侵", "劫持")
 PRIVACY_FACT_MARKERS = ("隐私", "手机号暴露", "资料公开", "信息泄露", "个人资料")
@@ -166,7 +191,10 @@ def _sentiment_details(
     )
     sarcastic = bool(
         negative
-        and any(marker in text.lower() for marker in ["真棒", "太稳定", "省得", "也就", "呵呵", "great update"])
+        and any(
+            marker in text.lower()
+            for marker in ["真棒", "太稳定", "省得", "也就", "呵呵", "great update"]
+        )
     )
     if sarcastic:
         return "negative", 0.84, True
@@ -209,11 +237,15 @@ def _evidence_supports_insight(
         marker in lowered for marker in DATA_LOSS_FACT_MARKERS
     ):
         return False, "unsupported_data_loss_classification"
-    if insight.event_type in {
-        EventType.COMPETITOR_FEATURE,
-        EventType.COMPETITOR_RELEASE,
-        EventType.COMPETITOR_PRICING,
-    } and not chunk.is_competitor:
+    if (
+        insight.event_type
+        in {
+            EventType.COMPETITOR_FEATURE,
+            EventType.COMPETITOR_RELEASE,
+            EventType.COMPETITOR_PRICING,
+        }
+        and not chunk.is_competitor
+    ):
         return False, "competitor_classification_without_competitor_source"
     return True, ""
 
@@ -224,10 +256,14 @@ def _impact(
     lowered = text.lower()
     if event_type == EventType.DATA_LOSS or symptom == SymptomType.DATA_LOSS:
         return ImpactType.DATA_LOST
-    if event_type in {EventType.SECURITY, EventType.PRIVACY} or symptom == SymptomType.EXPOSURE_RISK:
+    if (
+        event_type in {EventType.SECURITY, EventType.PRIVACY}
+        or symptom == SymptomType.EXPOSURE_RISK
+    ):
         return ImpactType.DATA_EXPOSED
     if feature == FeatureType.PAYMENT and any(
-        word in lowered for word in ["不可用", "失败", "闪退", "崩溃", "付不了", "blocked"]
+        word in lowered
+        for word in ["不可用", "失败", "闪退", "崩溃", "付不了", "blocked"]
     ):
         return ImpactType.TRANSACTION_BLOCKED
     if feature == FeatureType.LOGIN and any(
@@ -285,28 +321,34 @@ class TriageAgent:
                 chunk.text, SYMPTOM_KEYWORDS, SymptomType.USER_FEEDBACK
             )
             category = _category(chunk, symptom)
-            sentiment, sentiment_confidence, is_sarcastic = _sentiment_details(chunk.text)
+            sentiment, sentiment_confidence, is_sarcastic = _sentiment_details(
+                chunk.text
+            )
             if category == EventType.OTHER and sentiment in {"neutral", "positive"}:
                 continue
-            insights.append(ChunkInsight(
-                chunk_id=chunk.chunk_id,
-                evidence_ids=list(chunk.raw_item_ids),
-                product=chunk.product,
-                event_type=category,
-                feature=feature,
-                symptom=symptom,
-                impact=_impact(
-                    feature=feature, symptom=symptom,
-                    event_type=category, text=chunk.text,
-                ),
-                sentiment=sentiment,
-                sentiment_confidence=sentiment_confidence,
-                is_sarcastic=is_sarcastic,
-                confidence=0.62,
-                extracted_fact=chunk.text[:240],
-                created_at=chunk.created_at,
-                version=chunk.version,
-            ))
+            insights.append(
+                ChunkInsight(
+                    chunk_id=chunk.chunk_id,
+                    evidence_ids=list(chunk.raw_item_ids),
+                    product=chunk.product,
+                    event_type=category,
+                    feature=feature,
+                    symptom=symptom,
+                    impact=_impact(
+                        feature=feature,
+                        symptom=symptom,
+                        event_type=category,
+                        text=chunk.text,
+                    ),
+                    sentiment=sentiment,
+                    sentiment_confidence=sentiment_confidence,
+                    is_sarcastic=is_sarcastic,
+                    confidence=0.62,
+                    extracted_fact=chunk.text[:240],
+                    created_at=chunk.created_at,
+                    version=chunk.version,
+                )
+            )
         return ChunkInsightBatch(insights=insights)
 
     @staticmethod
@@ -324,11 +366,13 @@ class TriageAgent:
                 f"{insight.extracted_fact}"
             )
             feature = _find_label(
-                semantic_text, FEATURE_KEYWORDS,
+                semantic_text,
+                FEATURE_KEYWORDS,
                 insight.feature or FeatureType.PRODUCT_EXPERIENCE,
             )
             symptom = _find_label(
-                semantic_text, SYMPTOM_KEYWORDS,
+                semantic_text,
+                SYMPTOM_KEYWORDS,
                 insight.symptom or SymptomType.USER_FEEDBACK,
             )
             if category in {EventType.COMPLAINT, EventType.OTHER} and symptom in {
@@ -338,12 +382,17 @@ class TriageAgent:
                 SymptomType.DATA_LOSS,
             }:
                 category = EventType.BUG
-            groups[(insight.product, category, feature, symptom, insight.version)].append(insight)
+            groups[
+                (insight.product, category, feature, symptom, insight.version)
+            ].append(insight)
 
         candidates: list[IncidentCandidate] = []
-        for (product, category, feature, symptom, version), members in groups.items():
-            evidence_ids = list(
-                dict.fromkeys(
+        for (product, category, feature, symptom, version), members in sorted(
+            groups.items()
+        ):
+            members = sorted(members, key=lambda x: (x.chunk_id, x.extracted_fact))
+            evidence_ids = sorted(
+                set(
                     evidence_id
                     for member in members
                     for evidence_id in member.evidence_ids
@@ -352,14 +401,50 @@ class TriageAgent:
             first_seen = min(member.created_at for member in members)
             last_seen = max(member.created_at for member in members)
             combined = " ".join(member.extracted_fact for member in members)
-            sentiment, sentiment_confidence, inferred_sarcasm = _sentiment_details(combined)
+            by_source = {}
+            for member in sorted(members, key=lambda x: (x.chunk_id, x.extracted_fact)):
+                for evidence_id in member.evidence_ids:
+                    by_source.setdefault(evidence_id, []).append(member)
+            distribution = {
+                label: 0 for label in ("positive", "negative", "neutral", "mixed")
+            }
+            for rows in by_source.values():
+                labels = {row.sentiment for row in rows}
+                label = (
+                    "mixed"
+                    if "mixed" in labels or {"positive", "negative"} <= labels
+                    else (
+                        "negative"
+                        if "negative" in labels
+                        else "positive" if "positive" in labels else "neutral"
+                    )
+                )
+                distribution[label] += 1
+            sentiment = (
+                "mixed"
+                if distribution["mixed"]
+                or (distribution["positive"] and distribution["negative"])
+                else max(distribution, key=distribution.get)
+            )
+            sentiment_confidence = sum(
+                max(row.sentiment_confidence for row in rows)
+                for rows in by_source.values()
+            ) / len(by_source)
+            inferred_sarcasm = any(member.is_sarcastic for member in members)
             impact = next(
-                (member.impact for member in members if member.impact != ImpactType.UNKNOWN),
-                _impact(feature=feature, symptom=symptom, event_type=category, text=combined),
+                (
+                    member.impact
+                    for member in members
+                    if member.impact != ImpactType.UNKNOWN
+                ),
+                _impact(
+                    feature=feature, symptom=symptom, event_type=category, text=combined
+                ),
             )
             confidence = min(
                 0.96,
-                max(member.confidence for member in members) + 0.04 * (len(evidence_ids) - 1),
+                max(member.confidence for member in members)
+                + 0.04 * (len(evidence_ids) - 1),
             )
             stable = hashlib.sha1(
                 f"{product}|{category.value}|{feature}|{symptom}|{version}|{'|'.join(evidence_ids)}".encode(
@@ -379,7 +464,8 @@ class TriageAgent:
                         sentiment_confidence,
                         max(member.sentiment_confidence for member in members),
                     ),
-                    is_sarcastic=inferred_sarcasm or any(member.is_sarcastic for member in members),
+                    is_sarcastic=inferred_sarcasm
+                    or any(member.is_sarcastic for member in members),
                     confidence=confidence,
                     evidence_ids=evidence_ids,
                     occurrence_count=len(evidence_ids),
@@ -390,6 +476,21 @@ class TriageAgent:
                         f"{product} {version or '未知版本'}："
                         f"{feature.value}出现{symptom.value}，"
                         f"影响={impact.value}，共{len(evidence_ids)}条证据"
+                    ),
+                    insights=sorted(
+                        members, key=lambda item: (item.chunk_id, item.extracted_fact)
+                    ),
+                    sentiment_distribution=distribution,
+                    sarcastic_evidence_ids=sorted(
+                        {
+                            eid
+                            for item in members
+                            if item.is_sarcastic
+                            for eid in item.evidence_ids
+                        }
+                    ),
+                    impacts=sorted(
+                        {item.impact for item in members}, key=lambda item: item.value
                     ),
                 )
             )
@@ -481,10 +582,12 @@ class TriageAgent:
         run_trace_id: str = "",
         batch_id: str = "",
     ) -> list[IncidentCandidate]:
+        from .models import ChunkInsightDraftBatch
+
         prompt_version = "triage-v3"
         prompt, _usage = self.compiler.compile_triage_context(
             chunks,
-            ChunkInsightBatch.model_json_schema(),
+            ChunkInsightDraftBatch.model_json_schema(),
             trace_id=invocation_id,
             invocation_id=invocation_id,
             run_trace_id=run_trace_id,
@@ -498,29 +601,37 @@ class TriageAgent:
         )
         if self.store and self.compiler.last_manifest:
             self.store.save_context_manifest(self.compiler.last_manifest)
-        evidence_section = next(
-            (
-                section for section in self.compiler.last_manifest.sections
-                if section.name == "evidence"
-            ),
-            None,
-        ) if self.compiler.last_manifest else None
+        evidence_section = (
+            next(
+                (
+                    section
+                    for section in self.compiler.last_manifest.sections
+                    if section.name == "evidence"
+                ),
+                None,
+            )
+            if self.compiler.last_manifest
+            else None
+        )
         if evidence_section and evidence_section.excluded_ids:
             raise ValueError(
                 "triage map batch exceeds context budget; evidence chunks were "
                 "recorded as excluded and the batch was rejected instead of "
                 "silently dropping source data"
             )
-        included_chunk_ids = set(evidence_section.included_ids if evidence_section else [])
+        included_chunk_ids = set(
+            evidence_section.included_ids if evidence_section else []
+        )
         active_chunks = [
-            chunk for chunk in chunks
+            chunk
+            for chunk in chunks
             if not included_chunk_ids or chunk.chunk_id in included_chunk_ids
         ]
         result = self.runtime.run_structured(
             agent_name="TriageAgent",
             system_prompt=self.SYSTEM_PROMPT,
             prompt=prompt,
-            response_model=ChunkInsightBatch,
+            response_model=ChunkInsightDraftBatch,
             fallback=lambda: self._fallback_insights(active_chunks),
             max_reflections=2,
             prompt_version=prompt_version,
@@ -532,7 +643,8 @@ class TriageAgent:
             message_id=invocation_id,
             context_manifest=(
                 self.compiler.last_manifest.model_dump(mode="json")
-                if self.compiler.last_manifest else {}
+                if self.compiler.last_manifest
+                else {}
             ),
         )
         allowed_evidence = {
@@ -546,8 +658,16 @@ class TriageAgent:
             if chunk is None:
                 rejected_reasons["unknown_chunk_id"] += 1
                 continue
+            insight = ChunkInsight.model_validate(
+                {
+                    **insight.model_dump(),
+                    "product": chunk.product,
+                    "version": chunk.version,
+                    "created_at": chunk.created_at,
+                }
+            )
             if not insight.evidence_ids or not set(insight.evidence_ids).issubset(
-                allowed_evidence
+                set(chunk.raw_item_ids)
             ):
                 rejected_reasons["invalid_evidence_id"] += 1
                 continue
@@ -555,40 +675,54 @@ class TriageAgent:
             if not supported:
                 rejected_reasons[reason] += 1
                 continue
-            if insight.event_type == EventType.OTHER and insight.sentiment == "positive":
+            if (
+                insight.event_type == EventType.OTHER
+                and insight.sentiment == "positive"
+            ):
                 rejected_reasons["positive_other"] += 1
                 continue
-            valid_insights.append(insight)
+            valid_insights.append(
+                insight.model_copy(
+                    update={
+                        "product": chunk.product,
+                        "version": chunk.version,
+                        "created_at": chunk.created_at,
+                    }
+                )
+            )
         # This is Map-local normalization only. The occurrence threshold must be
         # applied after the pipeline merges every Map batch, otherwise a real
         # three-comment trend split across three batches would be dropped as
         # three unrelated singletons.
         reduced = self._reduce_insights(valid_insights, apply_gate=False)
         combined_reasons = dict(rejected_reasons)
-        self.runtime.traces.append(TraceEvent(
-            trace_id=invocation_id or f"triage-reduce-{uuid4().hex[:12]}",
-            stage="TriageMapValidation",
-            status="completed",
-            input_summary=f"{len(result.insights)} insights",
-            output_json={
-                "input_insights": len(result.insights),
-                "validated_insights": len(valid_insights),
-                "normalized_partial_candidates": len(reduced.candidates),
-                "gate_reasons": combined_reasons,
-            },
-            duration_ms=0,
-            model="deterministic-python",
-            batch_id=batch_id,
-            message_id=invocation_id,
-            run_trace_id=run_trace_id,
-            prompt_version=prompt_version,
-            skill_name=self.skill.spec.name,
-            skill_version=self.skill.spec.version,
-            context_manifest=(
-                self.compiler.last_manifest.model_dump(mode="json")
-                if self.compiler.last_manifest else {}
-            ),
-        ))
+        self.runtime.traces.append(
+            TraceEvent(
+                trace_id=invocation_id or f"triage-reduce-{uuid4().hex[:12]}",
+                stage="TriageMapValidation",
+                status="completed",
+                input_summary=f"{len(result.insights)} insights",
+                output_json={
+                    "input_insights": len(result.insights),
+                    "validated_insights": len(valid_insights),
+                    "normalized_partial_candidates": len(reduced.candidates),
+                    "gate_reasons": combined_reasons,
+                },
+                duration_ms=0,
+                model="deterministic-python",
+                batch_id=batch_id,
+                message_id=invocation_id,
+                run_trace_id=run_trace_id,
+                prompt_version=prompt_version,
+                skill_name=self.skill.spec.name,
+                skill_version=self.skill.spec.version,
+                context_manifest=(
+                    self.compiler.last_manifest.model_dump(mode="json")
+                    if self.compiler.last_manifest
+                    else {}
+                ),
+            )
+        )
         return reduced.candidates
 
 
@@ -610,6 +744,7 @@ class EvidenceAgent:
         self.tool_executor = tool_executor
         self.skill = skill or default_skill_context(AgentName.EVIDENCE)
         self.skill_registry = SkillRegistry()
+        self.compiler = ContextCompiler(runtime.settings.context_window)
 
     def run(
         self,
@@ -626,7 +761,9 @@ class EvidenceAgent:
         tool_call_ids: list[str] = []
         top_k = 8 if strategy in {"local_deep", "cloud_or_manual"} else 3
         if self.tool_executor:
-            self.skill_registry.ensure_tool_allowed(self.skill.spec, "load_raw_evidence")
+            self.skill_registry.ensure_tool_allowed(
+                self.skill.spec, "load_raw_evidence"
+            )
             raw_result = self.tool_executor.call(
                 agent=AgentName.EVIDENCE,
                 tool_name="load_raw_evidence",
@@ -637,7 +774,9 @@ class EvidenceAgent:
             tool_call_ids.append(raw_result.tool_call_id)
             if raw_result.status != "success":
                 raise ToolExecutionError(raw_result.error or "load_raw_evidence failed")
-            raw_evidence = [RawItem.model_validate(item) for item in raw_result.output["items"]]
+            raw_evidence = [
+                RawItem.model_validate(item) for item in raw_result.output["items"]
+            ]
 
             self.skill_registry.ensure_tool_allowed(self.skill.spec, "search_memory")
             search_result = self.tool_executor.call(
@@ -657,7 +796,9 @@ class EvidenceAgent:
             tool_call_ids.append(search_result.tool_call_id)
             if search_result.status != "success":
                 raise ToolExecutionError(search_result.error or "search_memory failed")
-            hits = [MemoryHit.model_validate(item) for item in search_result.output["hits"]]
+            hits = [
+                MemoryHit.model_validate(item) for item in search_result.output["hits"]
+            ]
         else:
             raw_evidence = self.store.get_raw_items(candidate.evidence_ids)
             hits = self.store.retrieve(
@@ -673,31 +814,57 @@ class EvidenceAgent:
         hits = [item for item in hits if item.document_id not in current_ids]
         historical = [hit for hit in hits if hit.document_type == "incident"]
         source_count = len({item.source.value for item in raw_evidence})
-        default_duplicate = max(
-            [hit.score for hit in historical] or [0.0]
-        )
+        default_duplicate = max([hit.score for hit in historical] or [0.0])
         ratings = [item.rating for item in raw_evidence if item.rating is not None]
         default_conflict = bool(ratings and min(ratings) <= 2 and max(ratings) >= 4)
-        prompt = json.dumps(
-            {
-                "skill": self.skill.prompt_fragment(),
-                "candidate": candidate.model_dump(mode="json"),
-                "raw_evidence": [
-                    {"id": item.id, "text": item.text, "source": item.source.value}
-                    for item in raw_evidence
-                ],
-                "historical_hits": [
-                    {
-                        "id": hit.document_id,
-                        "score": hit.score,
-                        "text": hit.text,
-                    }
-                    for hit in historical
-                ],
-                "schema": EvidenceAssessment.model_json_schema(),
-            },
-            ensure_ascii=False,
+        preliminary_pack = EvidencePack(
+            candidate=candidate,
+            raw_evidence=raw_evidence,
+            historical_hits=hits,
+            duplicate_probability=default_duplicate,
+            source_count=source_count,
+            sufficient=False,
+            retrieval_strategy=strategy,
+            batch_id=batch_id,
+            trace_id=trace_id,
+            tool_call_ids=tool_call_ids,
         )
+        prompt, _ = self.compiler.compile_evidence_context(
+            preliminary_pack,
+            EvidenceAssessment.model_json_schema(),
+            invocation_id=audit_id,
+            run_trace_id=run_trace_id or trace_id,
+            batch_id=batch_id,
+            model=self.runtime.settings.model,
+            system_prompt=self.SYSTEM_PROMPT,
+            skill_text=self.skill.prompt_fragment(),
+            skill_name=self.skill.spec.name,
+            skill_version=self.skill.spec.version,
+            prompt_version="evidence-v3",
+        )
+        manifest = self.compiler.last_manifest
+        manifest.tool_call_ids = tool_call_ids
+        self.store.save_context_manifest(manifest)
+
+        def validate_assessment(value):
+            if not set(value.evidence_ids) <= set(manifest.included_evidence_ids):
+                raise ValueError("EvidenceAgent cited invisible evidence")
+            if not set(value.memory_ids) <= set(
+                manifest.included_memory_ids + manifest.product_knowledge_ids
+            ):
+                raise ValueError("EvidenceAgent cited invisible memory")
+            if value.sufficient and not value.evidence_ids:
+                raise ValueError("sufficient assessment must cite visible evidence")
+            incident_ids = {hit.document_id for hit in historical} & set(
+                manifest.included_memory_ids
+            )
+            if value.duplicate_probability > 0 and not incident_ids.intersection(
+                value.memory_ids
+            ):
+                raise ValueError(
+                    "nonzero duplicate probability requires a cited historical incident; without one use 0"
+                )
+
         assessment = self.runtime.run_structured(
             agent_name="EvidenceAgent",
             system_prompt=self.SYSTEM_PROMPT,
@@ -707,20 +874,25 @@ class EvidenceAgent:
                 duplicate_probability=default_duplicate,
                 has_conflict=default_conflict,
                 sufficient=len(raw_evidence) >= 2
-                or candidate.category in {
+                or candidate.category
+                in {
                     EventType.COMPETITOR_FEATURE,
                     EventType.COMPETITOR_RELEASE,
                     EventType.COMPETITOR_PRICING,
                 },
                 notes="确定性检索回退",
+                evidence_ids=manifest.included_evidence_ids,
+                memory_ids=manifest.included_memory_ids,
             ),
-            prompt_version="evidence-v2",
+            prompt_version="evidence-v3",
             skill_name=self.skill.spec.name,
             skill_version=self.skill.spec.version,
             invocation_id=audit_id,
             run_trace_id=run_trace_id or trace_id,
             batch_id=batch_id,
             message_id=audit_id,
+            context_manifest=manifest.model_dump(mode="json"),
+            semantic_validator=validate_assessment,
         )
         return EvidencePack(
             candidate=candidate,
@@ -729,12 +901,15 @@ class EvidenceAgent:
             duplicate_probability=assessment.duplicate_probability,
             source_count=source_count,
             has_conflict=assessment.has_conflict,
-            sufficient=assessment.sufficient,
+            sufficient=assessment.sufficient and not manifest.truncation_reason,
             retrieval_strategy=strategy,
             notes=assessment.notes,
             trace_id=trace_id,
             batch_id=batch_id,
             tool_call_ids=tool_call_ids,
+            used_evidence_ids=assessment.evidence_ids,
+            used_memory_ids=assessment.memory_ids,
+            context_incomplete=bool(manifest.truncation_reason),
         )
 
 
@@ -774,7 +949,9 @@ class DecisionAgent:
             for keyword in ["重大", "全新", "AI", "免费", "开放", "发布", "上线"]
         )
         if candidate.category in {
-            EventType.SECURITY, EventType.PRIVACY, EventType.DATA_LOSS,
+            EventType.SECURITY,
+            EventType.PRIVACY,
+            EventType.DATA_LOSS,
         }:
             severity = Severity.P1 if len(candidate.evidence_ids) >= 2 else Severity.P2
         elif core and candidate.occurrence_count >= 10:
@@ -792,17 +969,18 @@ class DecisionAgent:
             severity=severity,
             should_alert=should_alert,
             requires_human_review=pack.has_conflict
-            or candidate.category in {
-                EventType.SECURITY, EventType.PRIVACY, EventType.DATA_LOSS,
+            or candidate.category
+            in {
+                EventType.SECURITY,
+                EventType.PRIVACY,
+                EventType.DATA_LOSS,
             },
             reason=(
                 f"{candidate.summary}；历史重复概率"
                 f"{pack.duplicate_probability:.2f}；证据充分={pack.sufficient}"
             ),
             suggested_action=(
-                "立即复现并建立专项工单"
-                if should_alert
-                else "纳入日报并持续观察"
+                "立即复现并建立专项工单" if should_alert else "纳入日报并持续观察"
             ),
             evidence_ids=candidate.evidence_ids,
             confidence=min(candidate.confidence, 0.9 if pack.sufficient else 0.6),
@@ -836,6 +1014,16 @@ class DecisionAgent:
         if self.store and self.compiler.last_manifest:
             self.store.save_context_manifest(self.compiler.last_manifest)
         try:
+            allowed_ids = set(self.compiler.last_manifest.included_evidence_ids)
+
+            def validate_references(draft):
+                if not draft.evidence_ids or not set(draft.evidence_ids).issubset(
+                    allowed_ids
+                ):
+                    raise ValueError(
+                        "decision references must be nonempty and belong to the actual ContextManifest"
+                    )
+
             draft = self.runtime.run_structured(
                 agent_name="DecisionAgent",
                 system_prompt=self.SYSTEM_PROMPT,
@@ -853,8 +1041,10 @@ class DecisionAgent:
                 message_id=invocation_id,
                 context_manifest=(
                     self.compiler.last_manifest.model_dump(mode="json")
-                    if self.compiler.last_manifest else {}
+                    if self.compiler.last_manifest
+                    else {}
                 ),
+                semantic_validator=validate_references,
             )
         except StructuredOutputFailure as exc:
             return DecisionFailure(
@@ -864,10 +1054,13 @@ class DecisionAgent:
                 last_output=exc.last_output,
                 traceback_text=exc.traceback_text,
             )
-        allowed_ids = {item.id for item in pack.raw_evidence}
         evidence_ids = [item for item in draft.evidence_ids if item in allowed_ids]
         if not evidence_ids:
-            evidence_ids = list(pack.candidate.evidence_ids)
+            return DecisionFailure(
+                candidate_id=pack.candidate.candidate_id,
+                reason="no visible evidence references",
+                attempts=1,
+            )
         return AlertDecision(
             decision_id=f"decision-{uuid4().hex[:16]}",
             candidate_id=pack.candidate.candidate_id,
@@ -903,9 +1096,7 @@ class DecisionAgent:
         )
 
 
-def apply_hard_rules(
-    decision: AlertDecision, pack: EvidencePack
-) -> AlertDecision:
+def apply_hard_rules(decision: AlertDecision, pack: EvidencePack) -> AlertDecision:
     candidate = pack.candidate
     evidence_count = len(set(decision.evidence_ids))
     if evidence_count == 0:
@@ -920,9 +1111,15 @@ def apply_hard_rules(
     should_alert = decision.should_alert
     review = decision.requires_human_review
     reason_suffixes: list[str] = []
-    if candidate.category in {
-        EventType.SECURITY, EventType.PRIVACY, EventType.DATA_LOSS,
-    } and evidence_count >= 2:
+    if (
+        candidate.category
+        in {
+            EventType.SECURITY,
+            EventType.PRIVACY,
+            EventType.DATA_LOSS,
+        }
+        and evidence_count >= 2
+    ):
         if severity in {Severity.P2, Severity.P3}:
             severity = Severity.P1
         should_alert = True
@@ -950,9 +1147,7 @@ def apply_hard_rules(
         f"{candidate.product}|{candidate.category.value}|"
         f"{candidate.feature.value}|{candidate.symptom.value}|{candidate.version}"
     )
-    fingerprint = hashlib.sha256(
-        fingerprint_source.encode("utf-8")
-    ).hexdigest()[:24]
+    fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()[:24]
     return decision.model_copy(
         update={
             "severity": severity,

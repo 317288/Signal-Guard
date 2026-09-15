@@ -33,7 +33,7 @@ from signalguard.models import (
     SourceType,
     utc_now,
 )
-from signalguard.service import PipelineServiceHolder
+from signalguard.worker_client import PipelineServiceHolder
 from signalguard.sample_data import build_sample_items, sample_csv_text
 
 
@@ -136,13 +136,47 @@ with tab_config:
     product_config = ProductConfig(
         own_product=own_product,
         competitors=[competitor_a, competitor_b],
-        competitor_urls=[
-            url for url in [competitor_url_a, competitor_url_b] if url
-        ],
+        competitor_urls=[url for url in [competitor_url_a, competitor_url_b] if url],
     )
     st.success("配置仅作用于本次页面会话；密钥不会显示在报告中。")
 
 with tab_import:
+    st.subheader("真实Steam评论（单一产品）")
+    steam_app_id = st.number_input(
+        "Steam App ID",
+        min_value=1,
+        value=431960,
+        help="431960是Wallpaper Engine示例；请改为你的产品ID。产品名使用上方配置。",
+    )
+    if st.button("采集最新评论并批量分析"):
+        try:
+            service = _service_holder().get(
+                _settings(
+                    llm_mode,
+                    context_window,
+                    feishu_webhook,
+                    allow_real_alerts,
+                    policy_mode,
+                )
+            )
+            st.session_state.service = service
+            with st.spinner(
+                "独立Worker正在采集并分析；首次最多100条，后续使用增量水位"
+            ):
+                result = service.collect(int(steam_app_id), product_config.own_product)
+            st.json(result.get("collection", {}))
+            if result.get("report"):
+                from signalguard.models import RunReport
+
+                st.session_state.report = RunReport.model_validate(result["report"])
+                st.success("真实评论分析完成，可到事件与反馈页查看")
+            else:
+                st.info("没有待分析的新评论")
+        except Exception as exc:
+            st.error(str(exc))
+    st.caption(
+        "定时采集：scripts/install_steam_schedule.ps1 -AppId <ID> -Product <产品名>；每12小时运行。无需保持网页打开。"
+    )
     st.subheader("导入评论")
     st.download_button(
         "下载120条示例CSV",
@@ -180,9 +214,7 @@ with tab_import:
         ]:
             if url:
                 try:
-                    additions.append(
-                        fetch_public_announcement(url, product=product)
-                    )
+                    additions.append(fetch_public_announcement(url, product=product))
                 except Exception as exc:
                     st.warning(f"{product} URL读取失败：{exc}")
             if pasted.strip():
@@ -203,16 +235,17 @@ with tab_import:
         st.write(f"当前待分析：{len(st.session_state['items'])} 条")
         if st.button("开始分析", type="primary"):
             settings = _settings(
-                llm_mode, context_window, feishu_webhook, allow_real_alerts,
+                llm_mode,
+                context_window,
+                feishu_webhook,
+                allow_real_alerts,
                 policy_mode,
             )
             service = _service_holder().get(settings)
             st.session_state.service = service
             try:
                 with st.spinner("正在通过后台消息总线执行三个Agent…"):
-                    report = service.submit(
-                        st.session_state["items"], product_config
-                    )
+                    report = service.submit(st.session_state["items"], product_config)
             except Exception as exc:
                 st.session_state.report = None
                 error_text = str(exc)
@@ -231,9 +264,7 @@ with tab_import:
                         "可访问后重试。"
                     )
                 else:
-                    st.info(
-                        "后台Agent执行失败，详细信息已写入消息总线死信记录。"
-                    )
+                    st.info("后台Agent执行失败，详细信息已写入消息总线死信记录。")
             else:
                 st.session_state.report = report
                 st.success(
@@ -375,7 +406,8 @@ with tab_feedback:
                 choices,
                 index=(
                     choices.index(label_text[current.label])
-                    if current and current.label in label_text else 0
+                    if current and current.label in label_text
+                    else 0
                 ),
                 key=f"feedback-select-{decision.decision_id}",
             )
@@ -385,7 +417,11 @@ with tab_feedback:
             ):
                 selected_label = label_map[selected_text]
                 before_id = current.feedback_id if current else ""
-                feedback = service.record_feedback(decision, selected_label)
+                feedback = service.record_feedback(
+                    decision,
+                    selected_label,
+                    expected_revision=current.revision if current else 0,
+                )
                 if feedback.feedback_id == before_id:
                     st.info("与当前有效反馈相同，未新增记录、未重复计算奖励。")
                 else:
@@ -427,9 +463,7 @@ with tab_feedback:
             )
 
 with tab_eval:
-    st.write(
-        "黄金集固定为20个支付闪退、竞品更新、反讽、重复和故障案例。"
-    )
+    st.write("黄金集固定为20个支付闪退、竞品更新、反讽、重复和故障案例。")
     if st.button("运行黄金集评估"):
         with st.spinner("正在使用规则模式运行隔离评估…"):
             st.session_state.evaluation = run_golden_evaluation(persist=True)
@@ -483,9 +517,7 @@ with tab_eval:
         "先确认Ollama在线；完整评估可能耗时数分钟。"
     )
     if st.button("运行11条真实模型边界探针"):
-        boundary_settings = _settings(
-            "ollama", context_window, "", False, "fixed"
-        )
+        boundary_settings = _settings("ollama", context_window, "", False, "fixed")
         with st.spinner("正在测量反讽、注入、噪声和中英混合边界…"):
             st.session_state.boundary_evaluation = run_model_boundary_evaluation(
                 boundary_settings, persist=True
@@ -503,14 +535,18 @@ with tab_eval:
         [0.0, 0.25, 0.5, 0.75, 0.9],
         default=[0.0, 0.5, 0.9],
     )
-    if st.button("运行选定Boundary Matrix", disabled=not matrix_windows or not matrix_noise):
+    if st.button(
+        "运行选定Boundary Matrix", disabled=not matrix_windows or not matrix_noise
+    ):
         matrix_settings = _settings("ollama", context_window, "", False, "fixed")
         with st.spinner("正在按窗口与噪声组合串行测量Qwen边界…"):
-            st.session_state.boundary_matrix_evaluation = run_boundary_matrix_evaluation(
-                matrix_settings,
-                context_windows=tuple(matrix_windows),
-                noise_ratios=tuple(matrix_noise),
-                persist=True,
+            st.session_state.boundary_matrix_evaluation = (
+                run_boundary_matrix_evaluation(
+                    matrix_settings,
+                    context_windows=tuple(matrix_windows),
+                    noise_ratios=tuple(matrix_noise),
+                    persist=True,
+                )
             )
     if st.session_state.boundary_matrix_evaluation:
         st.json(st.session_state.boundary_matrix_evaluation)

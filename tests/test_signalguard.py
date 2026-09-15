@@ -131,7 +131,7 @@ class IngestionTests(TempProject):
             created_at=NOW,
             text="支付页面闪退",
         )
-        duplicate = item.model_copy(update={"id": "two"})
+        duplicate = item.model_copy()  # Same source ID, not a different author's text.
         clean, count = deduplicate_items([item, duplicate])
         self.assertEqual(len(clean), 1)
         self.assertEqual(count, 1)
@@ -957,7 +957,7 @@ class IndustrialControlPlaneTests(TempProject):
         decision = report.decisions[0]
         chain = service.audit_chain(report.batch_id, candidate.candidate_id)
         agents = {item["agent"] for item in chain["context_manifests"]}
-        self.assertEqual(agents, {"triage", "decision"})
+        self.assertEqual(agents, {"triage", "evidence", "decision"})
         manifest = next(
             item for item in chain["context_manifests"]
             if item["agent"] == "decision"

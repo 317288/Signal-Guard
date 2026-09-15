@@ -14,9 +14,7 @@ from .memory import MemoryStore
 from .models import AlertDecision, EvidencePack, OutboxEvent, Severity
 
 
-def build_feishu_card(
-    decision: AlertDecision, pack: EvidencePack
-) -> dict[str, Any]:
+def build_feishu_card(decision: AlertDecision, pack: EvidencePack) -> dict[str, Any]:
     evidence_lines = [
         f"- `{item.id}` {item.text[:160]}" for item in pack.raw_evidence[:5]
     ]
@@ -76,41 +74,48 @@ class FeishuNotifier:
         self, decision: AlertDecision, pack: EvidencePack
     ) -> tuple[str, dict[str, Any]]:
         payload = build_feishu_card(decision, pack)
-        if (
-            not decision.should_alert
-            or decision.severity not in {Severity.P0, Severity.P1}
-        ):
+        if not decision.should_alert or decision.severity not in {
+            Severity.P0,
+            Severity.P1,
+        }:
             self.store.upsert_alert(
                 decision, payload, status="not_required", attempts=0
             )
             return "not_required", payload
         if not self.settings.allow_real_alerts or not self.settings.feishu_webhook:
-            self.store.upsert_alert(
-                decision, payload, status="preview", attempts=0
+            self.store.upsert_alert(decision, payload, status="preview", attempts=0)
+            self.store.enqueue_outbox(
+                OutboxEvent(
+                    event_id=f"outbox-{uuid4().hex[:16]}",
+                    event_type="feishu_alert",
+                    aggregate_id=decision.decision_id,
+                    idempotency_key=f"feishu:{decision.fingerprint}",
+                    payload={
+                        "card": payload,
+                        "decision": decision.model_dump(mode="json"),
+                    },
+                    status="preview",
+                )
             )
-            self.store.enqueue_outbox(OutboxEvent(
+            return "preview", payload
+
+        self.store.enqueue_outbox(
+            OutboxEvent(
                 event_id=f"outbox-{uuid4().hex[:16]}",
                 event_type="feishu_alert",
                 aggregate_id=decision.decision_id,
                 idempotency_key=f"feishu:{decision.fingerprint}",
                 payload={"card": payload, "decision": decision.model_dump(mode="json")},
-                status="preview",
-            ))
-            return "preview", payload
-
-        self.store.enqueue_outbox(OutboxEvent(
-            event_id=f"outbox-{uuid4().hex[:16]}",
-            event_type="feishu_alert",
-            aggregate_id=decision.decision_id,
-            idempotency_key=f"feishu:{decision.fingerprint}",
-            payload={"card": payload, "decision": decision.model_dump(mode="json")},
-            status="pending",
-        ))
+                status="pending",
+            )
+        )
         self.store.upsert_alert(decision, payload, status="pending", attempts=0)
         return "pending", payload
 
     def dispatch_pending(self, limit: int = 100) -> dict[str, str]:
         results: dict[str, str] = {}
+        if not self.settings.allow_real_alerts or not self.settings.feishu_webhook:
+            return results
         for event in self.store.list_outbox(limit=limit):
             decision = AlertDecision.model_validate(event.payload["decision"])
             payload = event.payload["card"]
@@ -121,7 +126,14 @@ class FeishuNotifier:
     def _send_event(
         self, event: OutboxEvent, decision: AlertDecision, payload: dict[str, Any]
     ) -> str:
-
+        with self.store._lock:
+            changed = self.store.connection.execute(
+                "UPDATE outbox_events SET status='processing' WHERE event_id=? AND status IN ('pending','retry_wait')",
+                (event.event_id,),
+            ).rowcount
+            self.store.connection.commit()
+        if not changed:
+            return "not_claimed"
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         last_error = ""
         for attempt in range(event.attempts + 1, 4):
@@ -136,13 +148,52 @@ class FeishuNotifier:
                     response_text = response.read().decode("utf-8", errors="replace")
                 if response.status // 100 != 2:
                     raise RuntimeError(f"HTTP {response.status}: {response_text}")
+                response_payload = json.loads(response_text)
+                if (
+                    response_payload.get("code", response_payload.get("StatusCode", 0))
+                    != 0
+                ):
+                    raise RuntimeError("Feishu rejected card: " + response_text[:200])
                 self.store.upsert_alert(
                     decision, payload, status="sent", attempts=attempt
                 )
-                self.store.update_outbox(event.event_id, status="sent", attempts=attempt)
+                self.store.update_outbox(
+                    event.event_id, status="sent", attempts=attempt
+                )
+                from .models import IncidentState
+
+                batch = self.store.incident_batch(decision.candidate_id)
+                if (
+                    batch
+                    and self.store.get_incident_state(decision.candidate_id)
+                    == IncidentState.ALERT_PENDING
+                ):
+                    self.store.set_incident_state(
+                        decision.candidate_id,
+                        batch,
+                        IncidentState.ALERTED,
+                        "outbox delivery confirmed",
+                    )
                 return "sent"
             except (OSError, urllib.error.URLError, RuntimeError) as exc:
                 last_error = str(exc)
+                if isinstance(exc, OSError) and not isinstance(
+                    exc, urllib.error.HTTPError
+                ):
+                    self.store.update_outbox(
+                        event.event_id,
+                        status="unknown_delivery",
+                        attempts=attempt,
+                        last_error=last_error,
+                    )
+                    self.store.upsert_alert(
+                        decision,
+                        payload,
+                        status="unknown_delivery",
+                        attempts=attempt,
+                        last_error=last_error,
+                    )
+                    return "unknown_delivery"
                 self.store.upsert_alert(
                     decision,
                     payload,

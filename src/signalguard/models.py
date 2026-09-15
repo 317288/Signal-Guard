@@ -188,7 +188,8 @@ def _canonical_enum(value: object, aliases: dict[str, Enum]) -> object:
         return aliases[normalized]
     # Prefer the longest contained alias so "支付页面" does not remain a new key.
     matches = [
-        (alias, member) for alias, member in aliases.items()
+        (alias, member)
+        for alias, member in aliases.items()
         if len(alias) >= 2 and alias in normalized
     ]
     return max(matches, key=lambda item: len(item[0]))[1] if matches else value
@@ -275,12 +276,19 @@ class RawItem(BaseModel):
     text: str = Field(min_length=1)
     url: str = ""
     is_competitor: bool = False
+    platform: str = "csv"
+    source_product_id: str = ""
+    source_record_id: str = ""
+    revision_id: str = ""
+    author_id: str | None = None
+    collected_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime | None = None
+    recommended: bool | None = None
 
     @field_validator("text")
     @classmethod
     def normalize_text(cls, value: str) -> str:
-        value = " ".join(value.split())
-        if not value:
+        if not value.strip():
             raise ValueError("text cannot be blank")
         return value
 
@@ -298,6 +306,24 @@ class SemanticChunk(BaseModel):
     start_offset: int = Field(default=0, ge=0)
     end_offset: int = Field(default=0, ge=0)
     content_hash: str = ""
+
+
+class ChunkInsightDraft(BaseModel):
+    chunk_id: str
+    evidence_ids: list[str] = Field(min_length=1)
+    event_type: EventType
+    feature: FeatureType
+    symptom: SymptomType
+    impact: ImpactType = ImpactType.UNKNOWN
+    sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    sentiment_confidence: float = Field(default=0.5, ge=0, le=1)
+    is_sarcastic: bool = False
+    confidence: float = Field(ge=0, le=1)
+    extracted_fact: str
+
+
+class ChunkInsightDraftBatch(BaseModel):
+    insights: list[ChunkInsightDraft]
 
 
 class ChunkInsight(BaseModel):
@@ -352,6 +378,10 @@ class IncidentCandidate(BaseModel):
     last_seen: datetime
     version: str = ""
     summary: str
+    insights: list[ChunkInsight] = Field(default_factory=list)
+    sentiment_distribution: dict[str, int] = Field(default_factory=dict)
+    sarcastic_evidence_ids: list[str] = Field(default_factory=list)
+    impacts: list[ImpactType] = Field(default_factory=list)
 
     @field_validator("feature", mode="before")
     @classmethod
@@ -399,6 +429,9 @@ class EvidencePack(BaseModel):
     trace_id: str = ""
     batch_id: str = ""
     tool_call_ids: list[str] = Field(default_factory=list)
+    used_evidence_ids: list[str] = Field(default_factory=list)
+    used_memory_ids: list[str] = Field(default_factory=list)
+    context_incomplete: bool = False
 
 
 class EvidenceRequest(BaseModel):
@@ -477,6 +510,7 @@ class ToolSpec(BaseModel):
     timeout_seconds: float = Field(default=10.0, gt=0)
     max_retries: int = Field(default=0, ge=0, le=5)
     side_effect: bool = False
+    execution_mode: Literal["cooperative", "process"] = "cooperative"
     required_permission: str
     allowed_agents: list[AgentName]
 
@@ -551,6 +585,12 @@ class ContextManifest(BaseModel):
     skill_name: str = ""
     skill_version: str = ""
     system_prompt: str = ""
+    attempt_id: str = ""
+    request_hash: str = ""
+    token_count_method: str = "estimated-conservative"
+    evidence_spans: list[dict[str, Any]] = Field(default_factory=list)
+    knowledge_states: dict[str, str] = Field(default_factory=dict)
+    excluded_knowledge: list[dict[str, str]] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=utc_now)
 
 
@@ -576,7 +616,15 @@ class OutboxEvent(BaseModel):
     aggregate_id: str
     idempotency_key: str
     payload: dict[str, Any]
-    status: Literal["pending", "processing", "sent", "retry_wait", "failed", "preview"] = "pending"
+    status: Literal[
+        "pending",
+        "processing",
+        "sent",
+        "retry_wait",
+        "failed",
+        "preview",
+        "unknown_delivery",
+    ] = "pending"
     attempts: int = Field(default=0, ge=0)
     last_error: str = ""
     available_at: datetime = Field(default_factory=utc_now)
@@ -620,6 +668,7 @@ class TraceEvent(BaseModel):
     message_id: str = ""
     run_trace_id: str = ""
     queue_wait_ms: float = Field(default=0, ge=0)
+    llm_wait_ms: float = Field(default=0, ge=0)
     reflection_attempts: int = Field(default=0, ge=0)
     prompt_version: str = ""
     skill_name: str = ""
@@ -633,15 +682,15 @@ class TraceEvent(BaseModel):
 
 class ProductConfig(BaseModel):
     own_product: str = "星河App"
-    competitors: list[str] = Field(default_factory=lambda: ["远航App", "光速App"])
+    competitors: list[str] = Field(default_factory=list)
     competitor_urls: list[str] = Field(default_factory=list)
 
     @field_validator("competitors")
     @classmethod
     def exactly_two_competitors(cls, value: list[str]) -> list[str]:
         cleaned = [item.strip() for item in value if item.strip()]
-        if len(cleaned) != 2:
-            raise ValueError("exactly two competitors are required")
+        if len(cleaned) > 2 or len(set(cleaned)) != len(cleaned):
+            raise ValueError("at most two distinct competitors are allowed")
         return cleaned
 
 

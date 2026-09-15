@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from .durability import TransactionConnection
 
 from .chroma_index import CPUEmbedder, ChromaIndex
 from .models import (
@@ -50,10 +51,13 @@ class MemoryStore:
     def __init__(self, db_path: Path, chroma_path: Path, embedding_model: str):
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self.connection = sqlite3.connect(db_path, check_same_thread=False)
+        self.connection = sqlite3.connect(
+            db_path, check_same_thread=False, factory=TransactionConnection, timeout=30
+        )
         self.connection.row_factory = sqlite3.Row
         self.fts_available = True
         self._create_schema()
+        self.connection.execute("PRAGMA journal_mode=WAL")
         self.embedder = CPUEmbedder(embedding_model)
         self.chroma = ChromaIndex(chroma_path, self.embedder)
         self._rehydrate_vector_index()
@@ -66,7 +70,7 @@ class MemoryStore:
     @staticmethod
     def _batches(items: list[Any], size: int = 64):
         for index in range(0, len(items), size):
-            yield items[index:index + size]
+            yield items[index : index + size]
 
     def _rehydrate_vector_index(self) -> None:
         """Rebuild a newly namespaced Chroma index from SQLite source data.
@@ -89,8 +93,7 @@ class MemoryStore:
                 FROM knowledge_items ORDER BY created_at"""
             ).fetchall()
         chunks = [
-            SemanticChunk.model_validate_json(row["payload_json"])
-            for row in chunk_rows
+            SemanticChunk.model_validate_json(row["payload_json"]) for row in chunk_rows
         ]
         incidents = [
             (AlertDecision.model_validate_json(row["payload_json"]), row["summary"])
@@ -103,7 +106,9 @@ class MemoryStore:
             self.chroma.upsert_incident(decision, summary)
         for item in knowledge:
             self.chroma.upsert_knowledge(
-                item["knowledge_id"], item["product"], item["text"],
+                item["knowledge_id"],
+                item["product"],
+                item["text"],
                 item["knowledge_type"],
             )
 
@@ -260,6 +265,13 @@ class MemoryStore:
             self.connection.commit()
 
     def save_raw_items(self, items: list[RawItem]) -> None:
+        for item in items:
+            existing = self.get_raw_items([item.id])
+            if existing and any(
+                getattr(existing[0], name) != getattr(item, name)
+                for name in ("text", "product", "version", "source", "created_at")
+            ):
+                raise ValueError(f"immutable evidence conflict: {item.id}")
         with self._lock:
             for item in items:
                 self.connection.execute(
@@ -274,12 +286,23 @@ class MemoryStore:
                       url=excluded.url, is_competitor=excluded.is_competitor,
                       payload_json=excluded.payload_json
                     """,
-                    (item.id, item.product, item.source.value, _iso(item.created_at),
-                     item.version, item.rating, item.text, item.url,
-                     int(item.is_competitor), item.model_dump_json()),
+                    (
+                        item.id,
+                        item.product,
+                        item.source.value,
+                        _iso(item.created_at),
+                        item.version,
+                        item.rating,
+                        item.text,
+                        item.url,
+                        int(item.is_competitor),
+                        item.model_dump_json(),
+                    ),
                 )
                 if self.fts_available:
-                    self.connection.execute("DELETE FROM raw_items_fts WHERE id=?", (item.id,))
+                    self.connection.execute(
+                        "DELETE FROM raw_items_fts WHERE id=?", (item.id,)
+                    )
                     self.connection.execute(
                         "INSERT INTO raw_items_fts(id, product, text) VALUES (?, ?, ?)",
                         (item.id, item.product, item.text),
@@ -294,9 +317,13 @@ class MemoryStore:
                       verification_state=CASE WHEN memory_records.verification_state='verified'
                         THEN memory_records.verification_state ELSE excluded.verification_state END,
                       source=excluded.source, updated_at=excluded.updated_at""",
-                    (f"raw:{item.id}", MemoryKind.SHORT_TERM.value,
-                     VerificationState.UNVERIFIED.value, item.source.value,
-                     _iso(datetime.now(timezone.utc))),
+                    (
+                        f"raw:{item.id}",
+                        MemoryKind.SHORT_TERM.value,
+                        VerificationState.UNVERIFIED.value,
+                        item.source.value,
+                        _iso(datetime.now(timezone.utc)),
+                    ),
                 )
             self.connection.commit()
 
@@ -306,9 +333,17 @@ class MemoryStore:
                 """INSERT OR REPLACE INTO chunks
                 (chunk_id, raw_item_ids_json, product, text, token_count, payload_json)
                 VALUES (?, ?, ?, ?, ?, ?)""",
-                [(item.chunk_id, json.dumps(item.raw_item_ids, ensure_ascii=False),
-                  item.product, item.text, item.token_count, item.model_dump_json())
-                 for item in chunks],
+                [
+                    (
+                        item.chunk_id,
+                        json.dumps(item.raw_item_ids, ensure_ascii=False),
+                        item.product,
+                        item.text,
+                        item.token_count,
+                        item.model_dump_json(),
+                    )
+                    for item in chunks
+                ],
             )
             self.connection.commit()
             self.chroma.upsert_chunks(chunks)
@@ -337,11 +372,21 @@ class MemoryStore:
                 (knowledge_id, product, knowledge_type, text, payload_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?,
                   COALESCE((SELECT created_at FROM knowledge_items WHERE knowledge_id=?), ?), ?)""",
-                (knowledge_id, product, knowledge_type, text,
-                 json.dumps(payload, ensure_ascii=False), knowledge_id, now, now),
+                (
+                    knowledge_id,
+                    product,
+                    knowledge_type,
+                    text,
+                    json.dumps(payload, ensure_ascii=False),
+                    knowledge_id,
+                    now,
+                    now,
+                ),
             )
             if self.fts_available:
-                self.connection.execute("DELETE FROM knowledge_fts WHERE id=?", (knowledge_id,))
+                self.connection.execute(
+                    "DELETE FROM knowledge_fts WHERE id=?", (knowledge_id,)
+                )
                 self.connection.execute(
                     "INSERT INTO knowledge_fts(id, product, text) VALUES (?, ?, ?)",
                     (knowledge_id, product, text),
@@ -350,10 +395,17 @@ class MemoryStore:
                 """INSERT OR REPLACE INTO memory_records
                 (document_id, memory_kind, verification_state, source, updated_at)
                 VALUES (?, ?, ?, ?, ?)""",
-                (f"knowledge:{knowledge_id}", MemoryKind.SEMANTIC.value,
-                 (VerificationState.VERIFIED.value if verified
-                  else VerificationState.UNVERIFIED.value),
-                 knowledge_type, now),
+                (
+                    f"knowledge:{knowledge_id}",
+                    MemoryKind.SEMANTIC.value,
+                    (
+                        VerificationState.VERIFIED.value
+                        if verified
+                        else VerificationState.UNVERIFIED.value
+                    ),
+                    knowledge_type,
+                    now,
+                ),
             )
             self.connection.commit()
         self.chroma.upsert_knowledge(knowledge_id, product, text, knowledge_type)
@@ -382,7 +434,11 @@ class MemoryStore:
             self.connection.execute(
                 "INSERT OR REPLACE INTO candidates(candidate_id, payload_json, created_at) "
                 "VALUES (?, ?, ?)",
-                (candidate.candidate_id, candidate.model_dump_json(), _iso(candidate.last_seen)),
+                (
+                    candidate.candidate_id,
+                    candidate.model_dump_json(),
+                    _iso(candidate.last_seen),
+                ),
             )
             self.connection.commit()
 
@@ -392,7 +448,9 @@ class MemoryStore:
                 "SELECT payload_json FROM candidates WHERE candidate_id=?",
                 (candidate_id,),
             ).fetchone()
-        return IncidentCandidate.model_validate_json(row["payload_json"]) if row else None
+        return (
+            IncidentCandidate.model_validate_json(row["payload_json"]) if row else None
+        )
 
     def save_decision(self, decision: AlertDecision, summary: str) -> bool:
         with self._lock:
@@ -402,13 +460,23 @@ class MemoryStore:
                 """INSERT INTO incidents
                 (decision_id, candidate_id, product, severity, summary, fingerprint,
                  payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (decision.decision_id, decision.candidate_id, decision.product,
-                 decision.severity.value, summary, decision.fingerprint,
-                 decision.model_dump_json(), _iso(decision.created_at)),
+                (
+                    decision.decision_id,
+                    decision.candidate_id,
+                    decision.product,
+                    decision.severity.value,
+                    summary,
+                    decision.fingerprint,
+                    decision.model_dump_json(),
+                    _iso(decision.created_at),
+                ),
             )
             self.connection.executemany(
                 "INSERT OR IGNORE INTO evidence_links(decision_id, evidence_id) VALUES (?, ?)",
-                [(decision.decision_id, evidence_id) for evidence_id in decision.evidence_ids],
+                [
+                    (decision.decision_id, evidence_id)
+                    for evidence_id in decision.evidence_ids
+                ],
             )
             if self.fts_available:
                 self.connection.execute(
@@ -419,9 +487,13 @@ class MemoryStore:
                 """INSERT OR REPLACE INTO memory_records
                 (document_id, memory_kind, verification_state, source, updated_at)
                 VALUES (?, ?, ?, ?, ?)""",
-                (f"incident:{decision.decision_id}", MemoryKind.SHORT_TERM.value,
-                 VerificationState.INFERRED.value, "agent_decision",
-                 _iso(datetime.now(timezone.utc))),
+                (
+                    f"incident:{decision.decision_id}",
+                    MemoryKind.SHORT_TERM.value,
+                    VerificationState.INFERRED.value,
+                    "agent_decision",
+                    _iso(datetime.now(timezone.utc)),
+                ),
             )
             self.connection.commit()
             self.chroma.upsert_incident(decision, summary)
@@ -430,7 +502,8 @@ class MemoryStore:
     def list_decisions(self, limit: int = 100) -> list[AlertDecision]:
         with self._lock:
             rows = self.connection.execute(
-                "SELECT payload_json FROM incidents ORDER BY created_at DESC LIMIT ?", (limit,)
+                "SELECT payload_json FROM incidents ORDER BY created_at DESC LIMIT ?",
+                (limit,),
             ).fetchall()
         return [AlertDecision.model_validate_json(row["payload_json"]) for row in rows]
 
@@ -444,9 +517,12 @@ class MemoryStore:
 
     def decision_exists(self, fingerprint: str) -> bool:
         with self._lock:
-            return self.connection.execute(
-                "SELECT 1 FROM incidents WHERE fingerprint=?", (fingerprint,)
-            ).fetchone() is not None
+            return (
+                self.connection.execute(
+                    "SELECT 1 FROM incidents WHERE fingerprint=?", (fingerprint,)
+                ).fetchone()
+                is not None
+            )
 
     def get_current_feedback(self, decision_id: str) -> FeedbackEvent | None:
         with self._lock:
@@ -486,8 +562,7 @@ class MemoryStore:
                 (feedback.decision_id,),
             ).fetchone()
             previous = (
-                FeedbackEvent.model_validate_json(row["payload_json"])
-                if row else None
+                FeedbackEvent.model_validate_json(row["payload_json"]) if row else None
             )
             if previous and previous.label == feedback.label:
                 return previous, False
@@ -495,8 +570,14 @@ class MemoryStore:
                 """INSERT INTO feedback
                 (feedback_id, decision_id, label, reward, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)""",
-                (feedback.feedback_id, feedback.decision_id, feedback.label.value,
-                 feedback.reward, feedback.model_dump_json(), _iso(feedback.created_at)),
+                (
+                    feedback.feedback_id,
+                    feedback.decision_id,
+                    feedback.label.value,
+                    feedback.reward,
+                    feedback.model_dump_json(),
+                    _iso(feedback.created_at),
+                ),
             )
             self.connection.execute(
                 """INSERT INTO current_feedback
@@ -506,24 +587,39 @@ class MemoryStore:
                   feedback_id=excluded.feedback_id, label=excluded.label,
                   reward=excluded.reward, payload_json=excluded.payload_json,
                   updated_at=excluded.updated_at""",
-                (feedback.decision_id, feedback.feedback_id, feedback.label.value,
-                 feedback.reward, feedback.model_dump_json(), _iso(feedback.created_at)),
+                (
+                    feedback.decision_id,
+                    feedback.feedback_id,
+                    feedback.label.value,
+                    feedback.reward,
+                    feedback.model_dump_json(),
+                    _iso(feedback.created_at),
+                ),
             )
             if feedback.label in {FeedbackLabel.VALID, FeedbackLabel.RESOLVED}:
                 self.connection.execute(
                     """UPDATE memory_records SET memory_kind=?, verification_state=?,
                     updated_at=? WHERE document_id=?""",
-                    (MemoryKind.LONG_TERM.value, VerificationState.VERIFIED.value,
-                     _iso(datetime.now(timezone.utc)),
-                     f"incident:{feedback.decision_id}"),
+                    (
+                        MemoryKind.LONG_TERM.value,
+                        VerificationState.VERIFIED.value,
+                        _iso(datetime.now(timezone.utc)),
+                        f"incident:{feedback.decision_id}",
+                    ),
                 )
-            elif feedback.label in {FeedbackLabel.FALSE_POSITIVE, FeedbackLabel.DUPLICATE}:
+            elif feedback.label in {
+                FeedbackLabel.FALSE_POSITIVE,
+                FeedbackLabel.DUPLICATE,
+            }:
                 self.connection.execute(
                     """UPDATE memory_records SET memory_kind=?, verification_state=?, updated_at=?
                     WHERE document_id=?""",
-                    (MemoryKind.SHORT_TERM.value, VerificationState.REJECTED.value,
-                     _iso(datetime.now(timezone.utc)),
-                     f"incident:{feedback.decision_id}"),
+                    (
+                        MemoryKind.SHORT_TERM.value,
+                        VerificationState.REJECTED.value,
+                        _iso(datetime.now(timezone.utc)),
+                        f"incident:{feedback.decision_id}",
+                    ),
                 )
             else:
                 # A severity correction is not an endorsement. In particular it
@@ -531,9 +627,12 @@ class MemoryStore:
                 self.connection.execute(
                     """UPDATE memory_records SET memory_kind=?, verification_state=?,
                     updated_at=? WHERE document_id=?""",
-                    (MemoryKind.SHORT_TERM.value, VerificationState.INFERRED.value,
-                     _iso(datetime.now(timezone.utc)),
-                     f"incident:{feedback.decision_id}"),
+                    (
+                        MemoryKind.SHORT_TERM.value,
+                        VerificationState.INFERRED.value,
+                        _iso(datetime.now(timezone.utc)),
+                        f"incident:{feedback.decision_id}",
+                    ),
                 )
             self.connection.commit()
             return previous, True
@@ -548,8 +647,14 @@ class MemoryStore:
                 """INSERT OR IGNORE INTO runs
                 (batch_id, trace_id, state, config_json, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?)""",
-                (batch_id, trace_id, RunState.CREATED.value,
-                 json.dumps(config or {}, ensure_ascii=False), now, now),
+                (
+                    batch_id,
+                    trace_id,
+                    RunState.CREATED.value,
+                    json.dumps(config or {}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
             )
             if cursor.rowcount:
                 self.connection.execute(
@@ -608,9 +713,17 @@ class MemoryStore:
             cursor = self.connection.execute(
                 """UPDATE runs SET state=?, updated_at=?, last_error=?
                 WHERE batch_id=? AND state=?""",
-                (to_state.value, now,
-                 reason if to_state in {RunState.FAILED, RunState.RETRY_WAIT} else "",
-                 batch_id, from_state.value),
+                (
+                    to_state.value,
+                    now,
+                    (
+                        reason
+                        if to_state in {RunState.FAILED, RunState.RETRY_WAIT}
+                        else ""
+                    ),
+                    batch_id,
+                    from_state.value,
+                ),
             )
             if cursor.rowcount != 1:
                 return False
@@ -640,8 +753,13 @@ class MemoryStore:
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(candidate_id) DO UPDATE SET state=excluded.state,
                   reason=excluded.reason, updated_at=excluded.updated_at""",
-                (candidate_id, batch_id, state.value, reason,
-                 _iso(datetime.now(timezone.utc))),
+                (
+                    candidate_id,
+                    batch_id,
+                    state.value,
+                    reason,
+                    _iso(datetime.now(timezone.utc)),
+                ),
             )
             self.connection.commit()
 
@@ -676,11 +794,29 @@ class MemoryStore:
                 (event_id, event_type, aggregate_id, idempotency_key, payload_json,
                  status, attempts, last_error, available_at, created_at, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (event.event_id, event.event_type, event.aggregate_id, event.idempotency_key,
-                 json.dumps(event.payload, ensure_ascii=False), event.status, event.attempts,
-                 event.last_error, _iso(event.available_at), _iso(event.created_at),
-                 _iso(event.updated_at)),
+                (
+                    event.event_id,
+                    event.event_type,
+                    event.aggregate_id,
+                    event.idempotency_key,
+                    json.dumps(event.payload, ensure_ascii=False),
+                    event.status,
+                    event.attempts,
+                    event.last_error,
+                    _iso(event.available_at),
+                    _iso(event.created_at),
+                    _iso(event.updated_at),
+                ),
             )
+            if cursor.rowcount == 0 and event.status == "pending":
+                self.connection.execute(
+                    "UPDATE outbox_events SET status='pending',payload_json=?,aggregate_id=?,attempts=0,last_error='' WHERE idempotency_key=? AND (status='preview' OR (status='failed' AND last_error='cancelled by human feedback'))",
+                    (
+                        json.dumps(event.payload, ensure_ascii=False),
+                        event.aggregate_id,
+                        event.idempotency_key,
+                    ),
+                )
             self.connection.commit()
             return cursor.rowcount == 1
 
@@ -691,8 +827,13 @@ class MemoryStore:
             self.connection.execute(
                 """UPDATE outbox_events SET status=?, attempts=?, last_error=?, updated_at=?
                 WHERE event_id=?""",
-                (status, attempts, last_error,
-                 _iso(datetime.now(timezone.utc)), event_id),
+                (
+                    status,
+                    attempts,
+                    last_error,
+                    _iso(datetime.now(timezone.utc)),
+                    event_id,
+                ),
             )
             self.connection.commit()
 
@@ -706,14 +847,22 @@ class MemoryStore:
                 "AND available_at<=? ORDER BY created_at LIMIT ?",
                 [*statuses, _iso(datetime.now(timezone.utc)), limit],
             ).fetchall()
-        return [OutboxEvent(
-            event_id=row["event_id"], event_type=row["event_type"],
-            aggregate_id=row["aggregate_id"], idempotency_key=row["idempotency_key"],
-            payload=json.loads(row["payload_json"]), status=row["status"],
-            attempts=row["attempts"], last_error=row["last_error"],
-            available_at=_dt(row["available_at"]), created_at=_dt(row["created_at"]),
-            updated_at=_dt(row["updated_at"]),
-        ) for row in rows]
+        return [
+            OutboxEvent(
+                event_id=row["event_id"],
+                event_type=row["event_type"],
+                aggregate_id=row["aggregate_id"],
+                idempotency_key=row["idempotency_key"],
+                payload=json.loads(row["payload_json"]),
+                status=row["status"],
+                attempts=row["attempts"],
+                last_error=row["last_error"],
+                available_at=_dt(row["available_at"]),
+                created_at=_dt(row["created_at"]),
+                updated_at=_dt(row["updated_at"]),
+            )
+            for row in rows
+        ]
 
     def save_tool_execution(self, call: ToolCall, result: ToolResult) -> None:
         with self._lock:
@@ -721,9 +870,17 @@ class MemoryStore:
                 """INSERT OR REPLACE INTO tool_calls
                 (tool_call_id, trace_id, batch_id, agent, tool_name, status,
                  call_json, result_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (call.tool_call_id, call.trace_id, call.batch_id, call.agent.value,
-                 call.tool_name, result.status, call.model_dump_json(),
-                 result.model_dump_json(), _iso(result.created_at)),
+                (
+                    call.tool_call_id,
+                    call.trace_id,
+                    call.batch_id,
+                    call.agent.value,
+                    call.tool_name,
+                    result.status,
+                    call.model_dump_json(),
+                    result.model_dump_json(),
+                    _iso(result.created_at),
+                ),
             )
             self.connection.commit()
 
@@ -731,7 +888,11 @@ class MemoryStore:
         with self._lock:
             self.connection.execute(
                 "INSERT INTO context_manifests(trace_id, payload_json, created_at) VALUES (?, ?, ?)",
-                (manifest.trace_id, manifest.model_dump_json(), _iso(manifest.created_at)),
+                (
+                    manifest.trace_id,
+                    manifest.model_dump_json(),
+                    _iso(manifest.created_at),
+                ),
             )
             self.connection.commit()
 
@@ -741,15 +902,19 @@ class MemoryStore:
                 """INSERT OR REPLACE INTO retrieval_snapshots
                 (snapshot_id, trace_id, batch_id, query, product, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (snapshot.snapshot_id, snapshot.trace_id, snapshot.batch_id,
-                 snapshot.query, snapshot.product, snapshot.model_dump_json(),
-                 _iso(snapshot.created_at)),
+                (
+                    snapshot.snapshot_id,
+                    snapshot.trace_id,
+                    snapshot.batch_id,
+                    snapshot.query,
+                    snapshot.product,
+                    snapshot.model_dump_json(),
+                    _iso(snapshot.created_at),
+                ),
             )
             self.connection.commit()
 
-    def audit_chain(
-        self, batch_id: str, candidate_id: str = ""
-    ) -> dict[str, Any]:
+    def audit_chain(self, batch_id: str, candidate_id: str = "") -> dict[str, Any]:
         """Return the correlated message/tool/retrieval/context/model audit chain."""
         with self._lock:
             messages = self.connection.execute(
@@ -775,34 +940,66 @@ class MemoryStore:
                 WHERE json_extract(payload_json, '$.batch_id')=? ORDER BY id""",
                 (batch_id,),
             ).fetchall()
-            decisions = self.connection.execute(
-                """SELECT payload_json FROM incidents
+            decisions = (
+                self.connection.execute(
+                    """SELECT payload_json FROM incidents
                 WHERE candidate_id=? ORDER BY created_at""",
-                (candidate_id,),
-            ).fetchall() if candidate_id else []
+                    (candidate_id,),
+                ).fetchall()
+                if candidate_id
+                else []
+            )
         manifest_payloads = [json.loads(row["payload_json"]) for row in manifests]
+        candidate = self.get_candidate(candidate_id) if candidate_id else None
+        evidence_ids = set(candidate.evidence_ids) if candidate else set()
         manifest_payloads = [
-            item for item in manifest_payloads
+            item
+            for item in manifest_payloads
             if item.get("batch_id") == batch_id
             and (
                 not candidate_id
-                or item.get("candidate_id") in {"", candidate_id}
+                or item.get("candidate_id") == candidate_id
+                or (
+                    item.get("agent") == "triage"
+                    and bool(evidence_ids & set(item.get("included_evidence_ids", [])))
+                )
             )
         ]
         invocation_ids = {
-            item.get("invocation_id") for item in manifest_payloads
+            item.get("invocation_id")
+            for item in manifest_payloads
             if item.get("invocation_id")
         }
         trace_payloads = [json.loads(row["payload_json"]) for row in traces]
-        if candidate_id and invocation_ids:
+        if candidate_id:
             trace_payloads = [
-                item for item in trace_payloads
+                item
+                for item in trace_payloads
                 if item.get("trace_id") in invocation_ids
-                or item.get("stage") != "DecisionAgent"
+            ]
+            messages = [
+                row
+                for row in messages
+                if (
+                    json.loads(row["payload_json"]).get("message_id") in invocation_ids
+                    or json.loads(row["payload_json"]).get("correlation_id")
+                    in invocation_ids
+                )
+            ]
+            tools = [
+                row
+                for row in tools
+                if json.loads(row["call_json"]).get("trace_id") in invocation_ids
+            ]
+            retrievals = [
+                row
+                for row in retrievals
+                if json.loads(row["payload_json"]).get("trace_id") in invocation_ids
             ]
         return {
             "batch_id": batch_id,
             "candidate_id": candidate_id,
+            "scope_note": "Triage Map calls can contain sibling chunks; only related invocation IDs are included. Shared Map input is not candidate-exclusive.",
             "messages": [
                 {"status": row["status"], **json.loads(row["payload_json"])}
                 for row in messages
@@ -835,7 +1032,9 @@ class MemoryStore:
                 "SELECT status, COUNT(*) count FROM agent_messages GROUP BY status"
             ).fetchall()
             counts = {
-                "tool_calls": self.connection.execute("SELECT COUNT(*) FROM tool_calls").fetchone()[0],
+                "tool_calls": self.connection.execute(
+                    "SELECT COUNT(*) FROM tool_calls"
+                ).fetchone()[0],
                 "retrieval_snapshots": self.connection.execute(
                     "SELECT COUNT(*) FROM retrieval_snapshots"
                 ).fetchone()[0],
@@ -876,8 +1075,13 @@ class MemoryStore:
             self.connection.execute(
                 "INSERT INTO traces(trace_id, stage, status, payload_json, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (trace.trace_id, trace.stage, trace.status, trace.model_dump_json(),
-                 _iso(trace.created_at)),
+                (
+                    trace.trace_id,
+                    trace.stage,
+                    trace.status,
+                    trace.model_dump_json(),
+                    _iso(trace.created_at),
+                ),
             )
             self.connection.commit()
 
@@ -888,10 +1092,18 @@ class MemoryStore:
                 (message_id, correlation_id, trace_id, batch_id, sender, recipient,
                  message_type, status, payload_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (message.message_id, message.correlation_id, message.trace_id,
-                 message.batch_id, message.sender.value, message.recipient.value,
-                 message.message_type.value, status, message.model_dump_json(),
-                 _iso(message.created_at)),
+                (
+                    message.message_id,
+                    message.correlation_id,
+                    message.trace_id,
+                    message.batch_id,
+                    message.sender.value,
+                    message.recipient.value,
+                    message.message_type.value,
+                    status,
+                    message.model_dump_json(),
+                    _iso(message.created_at),
+                ),
             )
             self.connection.commit()
 
@@ -902,7 +1114,9 @@ class MemoryStore:
             if len(sequence) == 2:
                 tokens.append(sequence)
             else:
-                tokens.extend(sequence[index:index + 2] for index in range(len(sequence) - 1))
+                tokens.extend(
+                    sequence[index : index + 2] for index in range(len(sequence) - 1)
+                )
         return list(dict.fromkeys(tokens))[:12]
 
     def _keyword_ranks(self, query: str, product: str, limit: int) -> list[str]:
@@ -924,7 +1138,10 @@ class MemoryStore:
                             f"WHERE {table} MATCH ? AND product=? ORDER BY rank LIMIT ?",
                             (expression, product, limit),
                         ).fetchall()
-                        ranked.extend((f"{prefix}:{row['id']}", float(row["rank"])) for row in rows)
+                        ranked.extend(
+                            (f"{prefix}:{row['id']}", float(row["rank"]))
+                            for row in rows
+                        )
                     ranked.sort(key=lambda item: item[1])
                     if ranked:
                         return [identifier for identifier, _ in ranked[:limit]]
@@ -949,7 +1166,9 @@ class MemoryStore:
         ranked_rows = [
             (f"{prefix}:{row['id']}", sum(token in row["text"] for token in tokens))
             for prefix, rows in (
-                ("raw", raw_rows), ("incident", incident_rows), ("knowledge", knowledge_rows)
+                ("raw", raw_rows),
+                ("incident", incident_rows),
+                ("knowledge", knowledge_rows),
             )
             for row in rows
         ]
@@ -965,28 +1184,43 @@ class MemoryStore:
                 ).fetchone()
                 if not row:
                     return None
-                return {"document_type": "raw_item", "product": row["product"],
-                        "text": row["text"], "created_at": _dt(row["created_at"]),
-                        "evidence_ids": [identifier]}
+                return {
+                    "document_type": "raw_item",
+                    "product": row["product"],
+                    "text": row["text"],
+                    "created_at": _dt(row["created_at"]),
+                    "evidence_ids": [identifier],
+                }
             if kind == "knowledge":
                 row = self.connection.execute(
                     "SELECT * FROM knowledge_items WHERE knowledge_id=?", (identifier,)
                 ).fetchone()
                 if not row:
                     return None
-                return {"document_type": "knowledge", "product": row["product"],
-                        "text": row["text"], "created_at": _dt(row["created_at"]),
-                        "evidence_ids": []}
+                return {
+                    "document_type": "knowledge",
+                    "product": row["product"],
+                    "text": row["text"],
+                    "created_at": _dt(row["created_at"]),
+                    "evidence_ids": [],
+                }
             row = self.connection.execute(
                 """SELECT i.*, GROUP_CONCAT(e.evidence_id) evidence_ids
                 FROM incidents i LEFT JOIN evidence_links e ON e.decision_id=i.decision_id
-                WHERE i.decision_id=? GROUP BY i.decision_id""", (identifier,)
+                WHERE i.decision_id=? GROUP BY i.decision_id""",
+                (identifier,),
             ).fetchone()
         if not row:
             return None
-        return {"document_type": "incident", "product": row["product"],
-                "text": row["summary"], "created_at": _dt(row["created_at"]),
-                "evidence_ids": (row["evidence_ids"] or "").split(",") if row["evidence_ids"] else []}
+        return {
+            "document_type": "incident",
+            "product": row["product"],
+            "text": row["summary"],
+            "created_at": _dt(row["created_at"]),
+            "evidence_ids": (
+                (row["evidence_ids"] or "").split(",") if row["evidence_ids"] else []
+            ),
+        }
 
     def retrieve(
         self,
@@ -1009,19 +1243,21 @@ class MemoryStore:
             vector_ids = []
             vector_error = f"{type(exc).__name__}: {exc}"[:1000]
         keyword_ids = self._keyword_ranks(query, product, search_limit)
-        vector_ranks = {identifier: rank for rank, identifier in enumerate(vector_ids, 1)}
-        keyword_ranks = {identifier: rank for rank, identifier in enumerate(keyword_ids, 1)}
+        vector_ranks = {
+            identifier: rank for rank, identifier in enumerate(vector_ids, 1)
+        }
+        keyword_ranks = {
+            identifier: rank for rank, identifier in enumerate(keyword_ids, 1)
+        }
         now = datetime.now(timezone.utc)
         hits: list[MemoryHit] = []
         for identifier in set(vector_ranks) | set(keyword_ranks):
             payload = self._document_payload(identifier)
             if not payload or payload["product"] != product:
                 continue
-            if (
-                as_of
-                and payload["created_at"].astimezone(timezone.utc)
-                >= as_of.astimezone(timezone.utc)
-            ):
+            if as_of and payload["created_at"].astimezone(
+                timezone.utc
+            ) >= as_of.astimezone(timezone.utc):
                 continue
             vector_component = RRF_K + 1
             keyword_component = RRF_K + 1
@@ -1037,7 +1273,11 @@ class MemoryStore:
                 1.0 / keyword_component if identifier in keyword_ranks else 0.0
             )
             rrf_normalized = min(1.0, rrf / (2.0 / (RRF_K + 1)))
-            age_days = max(0.0, (now - payload["created_at"].astimezone(timezone.utc)).total_seconds() / 86400)
+            age_days = max(
+                0.0,
+                (now - payload["created_at"].astimezone(timezone.utc)).total_seconds()
+                / 86400,
+            )
             recency = math.exp(-age_days / 90.0)
             score = min(1.0, 0.9 * rrf_normalized + 0.1 * recency)
             with self._lock:
@@ -1051,38 +1291,53 @@ class MemoryStore:
                 VerificationState.EXPIRED.value,
             }:
                 continue
-            hits.append(MemoryHit(
-                document_id=identifier, document_type=payload["document_type"],
-                product=payload["product"], text=payload["text"], score=score,
-                vector_score=vector_score, keyword_score=keyword_score,
-                recency_score=recency, evidence_ids=payload["evidence_ids"],
-                created_at=payload["created_at"],
-                memory_kind=(MemoryKind(metadata["memory_kind"])
-                             if metadata else MemoryKind.SHORT_TERM),
-                verification_state=(VerificationState(metadata["verification_state"])
-                                    if metadata else VerificationState.UNVERIFIED),
-            ))
+            hits.append(
+                MemoryHit(
+                    document_id=identifier,
+                    document_type=payload["document_type"],
+                    product=payload["product"],
+                    text=payload["text"],
+                    score=score,
+                    vector_score=vector_score,
+                    keyword_score=keyword_score,
+                    recency_score=recency,
+                    evidence_ids=payload["evidence_ids"],
+                    created_at=payload["created_at"],
+                    memory_kind=(
+                        MemoryKind(metadata["memory_kind"])
+                        if metadata
+                        else MemoryKind.SHORT_TERM
+                    ),
+                    verification_state=(
+                        VerificationState(metadata["verification_state"])
+                        if metadata
+                        else VerificationState.UNVERIFIED
+                    ),
+                )
+            )
         fused = sorted(hits, key=lambda item: item.score, reverse=True)
         selected = fused[:top_k]
-        self.save_retrieval_snapshot(RetrievalSnapshot(
-            snapshot_id=f"retrieval-{uuid4().hex[:16]}",
-            trace_id=trace_id,
-            batch_id=batch_id,
-            query=query,
-            product=product,
-            top_k=top_k,
-            as_of=as_of,
-            vector_ranking=vector_ids,
-            keyword_ranking=keyword_ids,
-            fused_ranking=[item.document_id for item in fused],
-            selected_ids=[item.document_id for item in selected],
-            filters={
-                "product": product,
-                "as_of": _iso(as_of) if as_of else None,
-                "vector_status": "failed" if vector_error else "ok",
-                "vector_error": vector_error,
-            },
-        ))
+        self.save_retrieval_snapshot(
+            RetrievalSnapshot(
+                snapshot_id=f"retrieval-{uuid4().hex[:16]}",
+                trace_id=trace_id,
+                batch_id=batch_id,
+                query=query,
+                product=product,
+                top_k=top_k,
+                as_of=as_of,
+                vector_ranking=vector_ids,
+                keyword_ranking=keyword_ids,
+                fused_ranking=[item.document_id for item in fused],
+                selected_ids=[item.document_id for item in selected],
+                filters={
+                    "product": product,
+                    "as_of": _iso(as_of) if as_of else None,
+                    "vector_status": "failed" if vector_error else "ok",
+                    "vector_error": vector_error,
+                },
+            )
+        )
         return selected
 
     def save_policy_state(self, name: str, payload: dict[str, Any]) -> None:
@@ -1091,7 +1346,11 @@ class MemoryStore:
                 """INSERT INTO policy_state(name, payload_json, updated_at) VALUES (?, ?, ?)
                 ON CONFLICT(name) DO UPDATE SET payload_json=excluded.payload_json,
                   updated_at=excluded.updated_at""",
-                (name, json.dumps(payload, ensure_ascii=False), _iso(datetime.now(timezone.utc))),
+                (
+                    name,
+                    json.dumps(payload, ensure_ascii=False),
+                    _iso(datetime.now(timezone.utc)),
+                ),
             )
             self.connection.commit()
 
@@ -1102,8 +1361,15 @@ class MemoryStore:
             ).fetchone()
         return json.loads(row["payload_json"]) if row else None
 
-    def upsert_alert(self, decision: AlertDecision, payload: dict[str, Any], *,
-                     status: str, attempts: int, last_error: str = "") -> None:
+    def upsert_alert(
+        self,
+        decision: AlertDecision,
+        payload: dict[str, Any],
+        *,
+        status: str,
+        attempts: int,
+        last_error: str = "",
+    ) -> None:
         with self._lock:
             self.connection.execute(
                 """INSERT INTO alerts
@@ -1112,7 +1378,14 @@ class MemoryStore:
                 ON CONFLICT(fingerprint) DO UPDATE SET status=excluded.status,
                   attempts=excluded.attempts, last_error=excluded.last_error,
                   payload_json=excluded.payload_json, updated_at=excluded.updated_at""",
-                (decision.fingerprint, decision.decision_id, status, attempts, last_error,
-                 json.dumps(payload, ensure_ascii=False), _iso(datetime.now(timezone.utc))),
+                (
+                    decision.fingerprint,
+                    decision.decision_id,
+                    status,
+                    attempts,
+                    last_error,
+                    json.dumps(payload, ensure_ascii=False),
+                    _iso(datetime.now(timezone.utc)),
+                ),
             )
             self.connection.commit()

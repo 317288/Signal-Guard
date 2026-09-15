@@ -1,4 +1,4 @@
-"""HelloAgents/Ollama runtime with bounded error-reflection and safe fallback."""
+"""Compatibility runtime; public LLMRuntime uses explicit native transport below."""
 
 from __future__ import annotations
 
@@ -23,7 +23,9 @@ T = TypeVar("T", bound=BaseModel)
 
 
 class StructuredOutputFailure(RuntimeError):
-    def __init__(self, message: str, *, attempts: int, last_output: str, traceback_text: str):
+    def __init__(
+        self, message: str, *, attempts: int, last_output: str, traceback_text: str
+    ):
         super().__init__(message)
         self.attempts = attempts
         self.last_output = last_output
@@ -185,6 +187,7 @@ class LLMRuntime:
         batch_id: str = "",
         message_id: str = "",
         context_manifest: dict | None = None,
+        semantic_validator=None,
     ) -> T:
         trace_id = invocation_id or str(uuid4())
         trace_context = {
@@ -258,7 +261,11 @@ class LLMRuntime:
                     response_format=response_format,
                 )
                 try:
-                    result = response_model.model_validate(extract_json_object(response))
+                    result = response_model.model_validate(
+                        extract_json_object(response)
+                    )
+                    if semantic_validator:
+                        semantic_validator(result)
                     break
                 except (ValueError, ValidationError) as validation_error:
                     last_traceback = traceback.format_exc(limit=8)[-2500:]

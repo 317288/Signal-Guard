@@ -1,11 +1,13 @@
 # SignalGuard
 
-SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆情告警 Agent 应用。它监控一个自家产品和两个竞品，通过三个异步 Agent 完成事件发现、历史证据检索和 P0～P3 风险定级。系统使用持久化 FSM、受控 Tools、版本化 Skills、分层记忆、上下文清单、Outbox、人工复核和分模块评估，目标是在单张 8GB CUDA 显卡上展示生产前 Agent 工程的关键控制面。
+SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆情告警 Agent 应用。它监控一个自家产品（最多两个可选竞品），通过三个异步 Agent 完成事件发现、历史证据检索和 P0～P3 风险定级。系统使用持久化 FSM、受控 Tools、版本化 Skills、分层记忆、上下文清单、Outbox、人工复核和分模块评估，目标是在单张 8GB CUDA 显卡上展示生产前 Agent 工程的关键控制面。
+
+本分支的新增功能、逐项验收和明确限制见 [九项改进实施与验收记录](docs/nine_improvements_implementation_2026-09-15.md)。Steam 采集器已实现，但本次现场网络请求未成功；不要把模拟采集测试或规则模式成绩当作真实采集/模型成绩。
 
 ## 系统是怎样运行的
 
 ```text
-评论CSV和竞品公告
+Steam公开评论 / 评论CSV / 可选竞品公告
   → 清洗、语义切片、Map批次
   → ChunkInsight / 确定性Reduce
   → AgentMessage / asyncio.Queue
@@ -16,7 +18,7 @@ SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆�
   → Outbox / 人工复核 / 飞书 / HTTP工单Mock
 ```
 
-三个 Agent 在同一个 Python 进程中，但它们不直接调用彼此。中央 MessageBus 使用一个 Router Queue 和三个有界邮箱传递 Pydantic `AgentMessage`。Streamlit 每次点击都会重跑脚本，因此后台 Queue 和 Worker 由一个全局单例线程持有；`@st.cache_resource` 只缓存这个 ServiceHolder，不会重复创建事件循环。
+三个 Agent 在独立的本地 Worker 进程中，但不直接调用彼此。中央 MessageBus 使用 Router Queue 和三个有界邮箱传递 Pydantic `AgentMessage`；其事件循环由 Worker 内的单例线程持有。Streamlit 和 CLI 通过带令牌的 localhost HTTP 连接 Worker，不拥有模型或队列，因此关闭网页不会停止批次。Worker 首次使用时自动启动，监听 127.0.0.1:8911；运行日志位于 `data/runtime/worker/worker.log`。升级代码后应在没有运行中任务时重启 Worker。
 
 宏观拓扑由持久化 FSM 控制。`asyncio.Queue` 只是运输层，SQLite 中的 `runs`、`run_state_transitions`、`incident_states` 和 `outbox_events` 才是可恢复的事实来源。消息处理失败会有界重试一次，耗尽后进入死信；同一业务告警通过 Outbox 幂等键阻止重复副作用。
 

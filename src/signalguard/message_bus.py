@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import traceback
+import time
+import threading
+from .execution import ExecutionScope, CURRENT_SCOPE, ExecutionExpired
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
@@ -61,6 +64,8 @@ class AsyncMessageBus:
         self.pending: dict[str, asyncio.Future[AgentPayload]] = {}
         self.tasks: list[asyncio.Task] = []
         self.started = False
+        self.scopes = {}
+        self.enqueued = {}
 
     def register(self, name: AgentName, handler: Handler) -> None:
         if name not in self.mailboxes:
@@ -72,12 +77,18 @@ class AsyncMessageBus:
             return
         missing = set(self.mailboxes) - set(self.handlers)
         if missing:
-            raise RuntimeError(f"missing message handlers: {sorted(item.value for item in missing)}")
+            raise RuntimeError(
+                f"missing message handlers: {sorted(item.value for item in missing)}"
+            )
         self.started = True
-        self.tasks.append(asyncio.create_task(self._router(), name="signalguard-router"))
+        self.tasks.append(
+            asyncio.create_task(self._router(), name="signalguard-router")
+        )
         for name in self.mailboxes:
             self.tasks.append(
-                asyncio.create_task(self._worker(name), name=f"signalguard-{name.value}-worker")
+                asyncio.create_task(
+                    self._worker(name), name=f"signalguard-{name.value}-worker"
+                )
             )
 
     async def stop(self) -> None:
@@ -86,6 +97,8 @@ class AsyncMessageBus:
         self.started = False
         for task in self.tasks:
             task.cancel()
+        for scope in self.scopes.values():
+            scope.cancelled.set()
         await asyncio.gather(*self.tasks, return_exceptions=True)
         self.tasks.clear()
         for future in self.pending.values():
@@ -94,6 +107,7 @@ class AsyncMessageBus:
         self.pending.clear()
 
     async def publish(self, message: AgentMessage) -> None:
+        self.enqueued.setdefault(message.message_id, time.perf_counter())
         self.store.save_message(message, "published")
         await self.ingress.put(message)
 
@@ -109,7 +123,9 @@ class AsyncMessageBus:
         if not self.started:
             await self.start()
         message_id = f"msg-{uuid4().hex[:16]}"
-        future: asyncio.Future[AgentPayload] = asyncio.get_running_loop().create_future()
+        future: asyncio.Future[AgentPayload] = (
+            asyncio.get_running_loop().create_future()
+        )
         self.pending[message_id] = future
         message = AgentMessage(
             message_id=message_id,
@@ -121,11 +137,16 @@ class AsyncMessageBus:
             payload=payload,
             deadline_at=datetime.now(timezone.utc) + timedelta(seconds=self.timeout),
         )
-        await self.publish(message)
+        scope = ExecutionScope(message.deadline_at.timestamp(), threading.Event())
+        self.scopes[message_id] = scope
         try:
+            await asyncio.wait_for(self.publish(message), timeout=self.timeout)
             return await asyncio.wait_for(future, timeout=self.timeout)
         finally:
+            scope.cancelled.set()
             self.pending.pop(message_id, None)
+            self.scopes.pop(message_id, None)
+            self.enqueued.pop(message_id, None)
 
     async def record_dead_letter(self, message: AgentMessage) -> None:
         self.store.save_message(message, "dead_letter")
@@ -151,6 +172,7 @@ class AsyncMessageBus:
                         else:
                             future.set_result(message.payload)
                     self.store.save_message(message, "resolved")
+                    self.enqueued.pop(message.message_id, None)
                 elif message.recipient in self.mailboxes:
                     await self.mailboxes[message.recipient].put(message)
                     self.store.save_message(message, "routed")
@@ -165,8 +187,37 @@ class AsyncMessageBus:
         while True:
             message = await mailbox.get()
             context_token = _CURRENT_AGENT_MESSAGE.set(message)
+            scope = self.scopes.get(message.message_id) or ExecutionScope(
+                (
+                    message.deadline_at.timestamp()
+                    if message.deadline_at
+                    else time.time() + self.timeout
+                ),
+                threading.Event(),
+            )
+            scope_token = CURRENT_SCOPE.set(scope)
             try:
+                scope.check()
+                self.store.save_message(message, "executing")
+                if hasattr(self, "journal"):
+                    with self.journal.lock, self.journal.db:
+                        self.journal.db.execute(
+                            "INSERT OR REPLACE INTO queue_metrics VALUES(?,?,?,?)",
+                            (
+                                message.message_id,
+                                message.batch_id,
+                                name.value,
+                                1000
+                                * (
+                                    time.perf_counter()
+                                    - self.enqueued.get(
+                                        message.message_id, time.perf_counter()
+                                    )
+                                ),
+                            ),
+                        )
                 result = await handler(message.payload)
+                scope.check()
                 response_type = {
                     AgentName.TRIAGE: MessageType.TRIAGE_RESULT,
                     AgentName.EVIDENCE: MessageType.EVIDENCE_RESULT,
@@ -195,10 +246,14 @@ class AsyncMessageBus:
                     message=str(exc),
                     traceback_text=traceback.format_exc(limit=12)[-4000:],
                 )
-                if message.attempt < self.max_retries:
+                if (
+                    message.attempt < self.max_retries
+                    and not isinstance(exc, ExecutionExpired)
+                    and not scope.cancelled.is_set()
+                ):
                     retry = message.model_copy(update={"attempt": message.attempt + 1})
                     self.store.save_message(message, "retrying")
-                    await asyncio.sleep(min(1.0, 0.1 * (2 ** message.attempt)))
+                    await asyncio.sleep(min(1.0, 0.1 * (2**message.attempt)))
                     await self.publish(retry)
                 else:
                     failed = message.model_copy(
@@ -219,5 +274,9 @@ class AsyncMessageBus:
                         )
                     )
             finally:
+                CURRENT_SCOPE.reset(scope_token)
                 _CURRENT_AGENT_MESSAGE.reset(context_token)
                 mailbox.task_done()
+                if message.message_id not in self.pending:
+                    self.scopes.pop(message.message_id, None)
+                    self.enqueued.pop(message.message_id, None)

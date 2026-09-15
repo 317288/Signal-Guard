@@ -9,7 +9,7 @@ from pathlib import Path
 from .config import Settings
 from .ingestion import load_review_csv
 from .models import ProductConfig
-from .service import PipelineService
+from .worker_client import RemoteService
 
 
 def main() -> None:
@@ -19,15 +19,11 @@ def main() -> None:
     parser.add_argument("--competitor", action="append", dest="competitors")
     parser.add_argument("--rules-only", action="store_true")
     args = parser.parse_args()
-    competitors = args.competitors or ["远航App", "光速App"]
-    if len(competitors) != 2:
-        parser.error("--competitor must be provided exactly twice")
-    config = ProductConfig(
-        own_product=args.own_product, competitors=competitors
-    )
-    settings = Settings.from_env(
-        llm_mode="rules" if args.rules_only else None
-    )
+    competitors = args.competitors or []
+    if len(competitors) > 2:
+        parser.error("--competitor supports at most two entries")
+    config = ProductConfig(own_product=args.own_product, competitors=competitors)
+    settings = Settings.from_env(llm_mode="rules" if args.rules_only else None)
     items, errors = load_review_csv(
         args.csv,
         own_product=config.own_product,
@@ -35,12 +31,9 @@ def main() -> None:
     )
     if errors:
         print(json.dumps({"csv_errors": errors}, ensure_ascii=False, indent=2))
-    service = PipelineService(settings)
-    try:
-        report = service.submit(items, config)
-        print(report.model_dump_json(indent=2))
-    finally:
-        service.close()
+    service = RemoteService(settings)
+    report = service.submit(items, config)
+    print(report.model_dump_json(indent=2))
 
 
 if __name__ == "__main__":

@@ -127,6 +127,12 @@ def load_review_csv(
                 text=row.get("text") or "",
                 url=(row.get("url") or "").strip(),
                 is_competitor=product in competitor_set,
+                platform=(row.get("platform") or "csv").strip(),
+                source_product_id=(row.get("source_product_id") or product).strip(),
+                source_record_id=(
+                    row.get("source_record_id") or row.get("id") or f"row-{row_number}"
+                ).strip(),
+                author_id=(row.get("author_id") or None),
             )
             items.append(item)
         except (ValueError, ValidationError) as exc:
@@ -134,97 +140,70 @@ def load_review_csv(
     return items, errors
 
 
-def deduplicate_items(items: Iterable[RawItem]) -> tuple[list[RawItem], int]:
-    seen: set[str] = set()
-    result: list[RawItem] = []
-    duplicate_count = 0
-    for item in items:
-        normalized = re.sub(r"\W+", "", item.text.lower())
-        key = hashlib.sha256(
-            f"{item.product}|{item.source.value}|{normalized}".encode("utf-8")
-        ).hexdigest()
-        if key in seen:
-            duplicate_count += 1
-            continue
-        seen.add(key)
-        result.append(item)
-    return result, duplicate_count
+def source_key(item: RawItem) -> str:
+    return json.dumps(
+        [
+            item.platform,
+            item.source_product_id or item.product,
+            item.source.value,
+            item.source_record_id or item.id,
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
 
 
-def _split_long_text(
-    text: str, *, max_tokens: int = 600, overlap_tokens: int = 80
-) -> list[str]:
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n+", text) if p.strip()]
-    if not paragraphs:
-        paragraphs = [text.strip()]
-    units: list[str] = []
-    for paragraph in paragraphs:
-        if estimate_tokens(paragraph) <= max_tokens:
-            units.append(paragraph)
-            continue
-        sentences = [
-            s.strip()
-            for s in re.split(r"(?<=[。！？.!?])\s*", paragraph)
-            if s.strip()
-        ]
-        units.extend(sentences or [paragraph])
+def revision_key(item: RawItem) -> str:
+    payload = [
+        source_key(item),
+        item.text,
+        item.product,
+        item.version,
+        item.created_at.isoformat(),
+        item.updated_at.isoformat() if item.updated_at else None,
+        item.rating,
+        item.recommended,
+        item.url,
+        item.author_id,
+    ]
+    return (
+        "rev-"
+        + hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
+    )
 
-    chunks: list[str] = []
-    current: list[str] = []
-    current_tokens = 0
-    for unit in units:
-        unit_tokens = estimate_tokens(unit)
-        if unit_tokens > max_tokens:
-            char_limit = max(100, int(len(unit) * max_tokens / unit_tokens))
-            pieces = [
-                unit[index : index + char_limit]
-                for index in range(0, len(unit), char_limit)
-            ]
-        else:
-            pieces = [unit]
-        for piece in pieces:
-            piece_tokens = estimate_tokens(piece)
-            if current and current_tokens + piece_tokens > max_tokens:
-                joined = "\n".join(current)
-                chunks.append(joined)
-                overlap: list[str] = []
-                overlap_count = 0
-                for prior in reversed(current):
-                    prior_tokens = estimate_tokens(prior)
-                    if overlap_count + prior_tokens > overlap_tokens:
-                        break
-                    overlap.insert(0, prior)
-                    overlap_count += prior_tokens
-                current = overlap
-                current_tokens = overlap_count
-            current.append(piece)
-            current_tokens += piece_tokens
-    if current:
-        chunks.append("\n".join(current))
-    bounded: list[str] = []
-    for chunk in chunks:
-        remaining = chunk
-        while estimate_tokens(remaining) > max_tokens:
-            low, high = 1, len(remaining)
-            best = 1
-            while low <= high:
-                middle = (low + high) // 2
-                if estimate_tokens(remaining[:middle]) <= max_tokens:
-                    best = middle
-                    low = middle + 1
-                else:
-                    high = middle - 1
-            piece = remaining[:best].strip()
-            if piece:
-                bounded.append(piece)
-            overlap_chars = min(
-                best - 1,
-                max(0, int(best * overlap_tokens / max_tokens)),
+
+def freeze_items(items: Iterable[RawItem]) -> list[RawItem]:
+    """Evidence IDs identify immutable revisions, never mutable platform records."""
+    return [
+        (
+            item.model_copy(
+                update={
+                    "source_record_id": item.source_record_id or item.id,
+                    "revision_id": revision_key(item),
+                    "id": revision_key(item),
+                }
             )
-            remaining = remaining[best - overlap_chars :].strip()
-        if remaining:
-            bounded.append(remaining)
-    return bounded
+            if not item.revision_id
+            else item
+        )
+        for item in items
+    ]
+
+
+def deduplicate_items(items: Iterable[RawItem]) -> tuple[list[RawItem], int]:
+    # Distinct users/records with identical text are legitimate independent rows.
+    selected: dict[str, RawItem] = {}
+    count = 0
+    for item in items:
+        count += 1
+        key = source_key(item)
+        prior = selected.get(key)
+        if prior is None or (item.updated_at or item.created_at, revision_key(item)) > (
+            prior.updated_at or prior.created_at,
+            revision_key(prior),
+        ):
+            selected[key] = item
+    return list(selected.values()), count - len(selected)
 
 
 def make_semantic_chunks(items: Iterable[RawItem]) -> list[SemanticChunk]:
@@ -235,18 +214,13 @@ def make_semantic_chunks(items: Iterable[RawItem]) -> list[SemanticChunk]:
             SourceType.RSS,
             SourceType.PASTED,
         }
-        parts = _split_long_text(item.text) if is_long_source else [item.text]
-        search_cursor = 0
-        for index, part in enumerate(parts, start=1):
-            start_offset = item.text.find(part, search_cursor)
-            if start_offset < 0:
-                start_offset = item.text.find(part)
-            if start_offset < 0:
-                # Normalized paragraph joins may not be byte-identical to the source.
-                # Keep a conservative mapping instead of inventing a precise offset.
-                start_offset = 0
-            end_offset = min(len(item.text), start_offset + len(part))
-            search_cursor = max(search_cursor, end_offset)
+        spans = (
+            source_spans(item.text)
+            if is_long_source or estimate_tokens(item.text) > 600
+            else [(0, len(item.text))]
+        )
+        for index, (start_offset, end_offset) in enumerate(spans, start=1):
+            part = item.text[start_offset:end_offset]
             digest = hashlib.sha1(
                 f"{item.id}|{index}|{part}".encode("utf-8")
             ).hexdigest()[:12]
@@ -267,6 +241,47 @@ def make_semantic_chunks(items: Iterable[RawItem]) -> list[SemanticChunk]:
                 )
             )
     return chunks
+
+
+def source_spans(
+    text: str, max_tokens: int = 600, overlap_tokens: int = 80
+) -> list[tuple[int, int]]:
+    """Slice the original string; offsets are exact even for repeated paragraphs."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < len(text):
+        low, high = start + 1, len(text)
+        end = low
+        while low <= high:
+            middle = (low + high) // 2
+            if estimate_tokens(text[start:middle]) <= max_tokens:
+                end = middle
+                low = middle + 1
+            else:
+                high = middle - 1
+        if end < len(text):
+            boundaries = [
+                match.end() + start
+                for match in re.finditer(r"[。！？.!?\n]", text[start:end])
+            ]
+            useful = [
+                position
+                for position in boundaries
+                if position > start + (end - start) // 2
+            ]
+            if useful:
+                end = useful[-1]
+        spans.append((start, end))
+        if end == len(text):
+            break
+        next_start = end
+        while (
+            next_start > start + 1
+            and estimate_tokens(text[next_start - 1 : end]) <= overlap_tokens
+        ):
+            next_start -= 1
+        start = max(start + 1, next_start)
+    return spans
 
 
 def make_map_batches(
@@ -367,9 +382,9 @@ def fetch_public_announcement(
     text = parser.text()
     if not text:
         raise ValueError("public page contains no readable text")
-    stable_id = item_id or "announcement-" + hashlib.sha1(
-        url.encode("utf-8")
-    ).hexdigest()[:12]
+    stable_id = (
+        item_id or "announcement-" + hashlib.sha1(url.encode("utf-8")).hexdigest()[:12]
+    )
     return RawItem(
         id=stable_id,
         product=product,

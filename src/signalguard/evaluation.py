@@ -27,8 +27,11 @@ from .sample_data import build_gold_cases
 def _safe_git_commit() -> str:
     try:
         return subprocess.run(
-            ["git", "rev-parse", "HEAD"], capture_output=True, text=True,
-            check=True, timeout=5,
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
         ).stdout.strip()
     except Exception:
         return "unknown"
@@ -81,9 +84,7 @@ def _macro_f1(expected: list[str], predicted: list[str]) -> float:
         precision = tp / (tp + fp) if tp + fp else 0.0
         recall = tp / (tp + fn) if tp + fn else 0.0
         f1_scores.append(
-            2 * precision * recall / (precision + recall)
-            if precision + recall
-            else 0.0
+            2 * precision * recall / (precision + recall) if precision + recall else 0.0
         )
     return sum(f1_scores) / len(f1_scores)
 
@@ -122,15 +123,17 @@ def run_golden_evaluation(
         base = Path(temp_dir)
         for case in cases:
             case_dir = base / case.case_id
-            case_settings = base_settings.model_copy(update={
-                "db_path": case_dir / "eval.db",
-                "chroma_path": case_dir / "chroma",
-                "llm_mode": mode,
-                "embedding_model": "hashing",
-                "policy_mode": "fixed",
-                "allow_real_alerts": False,
-                "feishu_webhook": "",
-            })
+            case_settings = base_settings.model_copy(
+                update={
+                    "db_path": case_dir / "eval.db",
+                    "chroma_path": case_dir / "chroma",
+                    "llm_mode": mode,
+                    "embedding_model": "hashing",
+                    "policy_mode": "fixed",
+                    "allow_real_alerts": False,
+                    "feishu_webhook": "",
+                }
+            )
             service = PipelineService(case_settings)
             try:
                 error = ""
@@ -154,7 +157,11 @@ def run_golden_evaluation(
                         structured += 1
                 candidates = report.candidates if report else []
                 candidate = next(
-                    (item for item in candidates if item.category == case.expected_category),
+                    (
+                        item
+                        for item in candidates
+                        if item.category == case.expected_category
+                    ),
                     candidates[0] if candidates else None,
                 )
                 detected = candidate is not None
@@ -163,26 +170,32 @@ def run_golden_evaluation(
                 category_prediction = candidate.category.value if candidate else "none"
                 category_ok = (
                     category_prediction == case.expected_category.value
-                    if case.expected_detected else not detected
+                    if case.expected_detected
+                    else not detected
                 )
                 category_correct += int(category_ok)
                 pack = next(
                     (
-                        item for item in (report.evidence_packs if report else [])
-                        if candidate and item.candidate.candidate_id == candidate.candidate_id
+                        item
+                        for item in (report.evidence_packs if report else [])
+                        if candidate
+                        and item.candidate.candidate_id == candidate.candidate_id
                     ),
                     None,
                 )
                 decision = next(
                     (
-                        item for item in (report.decisions if report else [])
+                        item
+                        for item in (report.decisions if report else [])
                         if candidate and item.candidate_id == candidate.candidate_id
                     ),
                     None,
                 )
                 if decision:
                     predicted = decision.severity.value
-                    evidence_set = {item.id for item in case.items}
+                    from .ingestion import freeze_items
+
+                    evidence_set = {item.id for item in freeze_items(case.items)}
                     evidence_valid = bool(
                         decision.evidence_ids
                         and set(decision.evidence_ids).issubset(evidence_set)
@@ -250,20 +263,30 @@ def run_golden_evaluation(
                         "expected_alert": case.expected_alert,
                         "predicted_alert": predicted_alert,
                         "expected_impact": case.expected_impact.value,
-                        "predicted_impact": candidate.impact.value if candidate else "none",
+                        "predicted_impact": (
+                            candidate.impact.value if candidate else "none"
+                        ),
                         "expected_sentiment": case.expected_sentiment,
-                        "predicted_sentiment": candidate.sentiment if candidate else "none",
+                        "predicted_sentiment": (
+                            candidate.sentiment if candidate else "none"
+                        ),
                         "expected_sarcastic": case.expected_sarcastic,
-                        "predicted_sarcastic": candidate.is_sarcastic if candidate else False,
+                        "predicted_sarcastic": (
+                            candidate.is_sarcastic if candidate else False
+                        ),
                         "expected_conflict": case.expected_conflict,
                         "predicted_conflict": pack.has_conflict if pack else False,
                         "evidence_valid": evidence_valid,
                         "boundary_type": case.boundary_type,
                         "passed": bool(
-                            detection_ok and category_ok
+                            detection_ok
+                            and category_ok
                             and predicted == case.expected_severity.value
                             and predicted_alert == case.expected_alert
-                            and impact_ok and sentiment_ok and sarcasm_ok and conflict_ok
+                            and impact_ok
+                            and sentiment_ok
+                            and sarcasm_ok
+                            and conflict_ok
                             and evidence_valid
                         ),
                         "error": error,
@@ -274,7 +297,9 @@ def run_golden_evaluation(
     total = len(cases)
     precision = alert_tp / (alert_tp + alert_fp) if alert_tp + alert_fp else 1.0
     recall = alert_tp / (alert_tp + alert_fn) if alert_tp + alert_fn else 1.0
-    alert_f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    alert_f1 = (
+        2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    )
     metadata = evaluation_metadata(
         base_settings.model_copy(update={"llm_mode": mode}),
         f"golden20-{mode}",
@@ -296,20 +321,32 @@ def run_golden_evaluation(
         alert_recall=recall,
         alert_f1=alert_f1,
         impact_accuracy=impact_correct / semantic_total if semantic_total else 1.0,
-        sentiment_accuracy=sentiment_correct / semantic_total if semantic_total else 1.0,
+        sentiment_accuracy=(
+            sentiment_correct / semantic_total if semantic_total else 1.0
+        ),
         sarcasm_accuracy=sarcasm_correct / semantic_total if semantic_total else 1.0,
         conflict_accuracy=conflict_correct / conflict_total if conflict_total else 1.0,
         agent_metrics={
             "TriageAgent": {
                 "detection_accuracy": detection_correct / total if total else 0.0,
                 "category_accuracy": category_correct / total if total else 0.0,
-                "impact_accuracy": impact_correct / semantic_total if semantic_total else 1.0,
-                "sentiment_accuracy": sentiment_correct / semantic_total if semantic_total else 1.0,
-                "sarcasm_accuracy": sarcasm_correct / semantic_total if semantic_total else 1.0,
+                "impact_accuracy": (
+                    impact_correct / semantic_total if semantic_total else 1.0
+                ),
+                "sentiment_accuracy": (
+                    sentiment_correct / semantic_total if semantic_total else 1.0
+                ),
+                "sarcasm_accuracy": (
+                    sarcasm_correct / semantic_total if semantic_total else 1.0
+                ),
             },
             "EvidenceAgent": {
-                "conflict_accuracy": conflict_correct / conflict_total if conflict_total else 1.0,
-                "duplicate_block_rate": duplicate_blocked / duplicate_total if duplicate_total else 1.0,
+                "conflict_accuracy": (
+                    conflict_correct / conflict_total if conflict_total else 1.0
+                ),
+                "duplicate_block_rate": (
+                    duplicate_blocked / duplicate_total if duplicate_total else 1.0
+                ),
             },
             "DecisionAgent": {
                 "severity_macro_f1": _macro_f1(expected_labels, predicted_labels),
@@ -324,9 +361,9 @@ def run_golden_evaluation(
     )
     if persist:
         path = persist_evaluation_result(result.model_dump(mode="json"), output_dir)
-        result = result.model_copy(update={
-            "metadata": {**result.metadata, "result_path": str(path.resolve())}
-        })
+        result = result.model_copy(
+            update={"metadata": {**result.metadata, "result_path": str(path.resolve())}}
+        )
     return result
 
 
@@ -340,7 +377,16 @@ def run_policy_replay(epochs: int = 30) -> dict[str, float | int | list[int]]:
         ("medium", 1.0, 5, 0.3, True, 0.70, "消息", [-1.0, 2.0, 1.0]),
         ("high", 1.0, 8, 0.1, True, 0.45, "支付", [-2.0, 0.5, 1.8]),
     ]
-    for name, negative, count, duplicate, conflict, confidence, feature, rewards in specs:
+    for (
+        name,
+        negative,
+        count,
+        duplicate,
+        conflict,
+        confidence,
+        feature,
+        rewards,
+    ) in specs:
         candidate = IncidentCandidate(
             candidate_id=f"replay-{name}",
             product="星河App",
