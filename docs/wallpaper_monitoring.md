@@ -69,7 +69,7 @@ CLI 定时路径固定深度检索、禁止真实飞书发送，避免环境变�
 
 安装脚本：`scripts/install_steam_schedule.ps1 -AppId 431960 -Product 'Wallpaper Engine'`。
 独立任务名 `SignalGuard-Steam-431960`；路径固定真实库，Ollama 严格模式，每轮最多20条分析，不需要网页开着。
-当前 Windows 用户需登录、电脑开机联网、Ollama 可用。不是云端全天在线服务。
+当前 Windows 用户需登录、电脑开机联网、Ollama 可用。保留 Windows 默认电源保护：电池供电时不启动、转为电池时停止，所以请接通电源。不是云端全天在线服务。
 
 ```powershell
 Get-ScheduledTask -TaskName 'SignalGuard-Steam-431960'
@@ -92,6 +92,7 @@ Enable-ScheduledTask -TaskName 'SignalGuard-Steam-431960'
 - 初版完整产品配置导致4K预算不足，未绕过预算或放大上下文；已改精简规则、真实 Draft Schema 预算预检，并增加真实长度 revision ID 的4K测试。
 - 最终pytest：78项通过，0失败/错误/跳过，99.665秒；2项第三方弃用警告，不影响通过。
 - 任务已注册启用：`SignalGuard-Steam-431960`，间隔`PT12H`，首次计划时间2026-09-16 22:33:53（本机时区）。注册时Ready、尚未执行；不能把注册成功当作长期调度已验证。
+- 22:34:43手动请求首次启动后状态为Queued；当时数据库没有新增采集记录，因此不将LastTaskResult=0解读成该轮采集已完成。下一计划时间2026-09-17 10:33:53。定时任务已启用，但尚未验证计划任务实际完成一轮；手动CLI/Worker路径已通过。
 - 运行证据 JSON/XML 保存在 `data/runtime/`，不上传含真实评论的报告。
 
 这些结果证明采集和模型路径可工作，不代表真实评论分类准确率已达到某个百分比。全语言噪声、模糊归因、讽刺仍需标注评估和人工反馈。
