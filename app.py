@@ -69,7 +69,10 @@ def _settings(
     allow_real_alerts: bool,
     policy_mode: str,
 ) -> Settings:
+    folder = PROJECT_ROOT / "data/runtime" / ("steam-wallpaper" if live_mode else "regression-ui")
     return Settings.from_env(
+        db_path=folder / "signalguard.db",
+        chroma_path=folder / "chroma",
         llm_mode=llm_mode,
         context_window=context_window,
         feishu_webhook=feishu_webhook,
@@ -85,6 +88,15 @@ def _service_holder() -> PipelineServiceHolder:
 
 
 _init_state()
+
+workspace_label = st.radio("数据工作区", ["固定回归：示例与CSV", "真实监控：Wallpaper Engine"], horizontal=True)
+live_mode = workspace_label.startswith("真实")
+if st.session_state.get("workspace_label") != workspace_label:
+    for name in ("report", "service", "evaluation", "qwen_evaluation"):
+        st.session_state[name] = None
+    st.session_state["items"] = []
+    st.session_state["workspace_label"] = workspace_label
+st.caption("真实监控与固定回归使用不同 SQLite / Chroma 目录；切换不会删除历史数据。")
 
 st.title("SignalGuard · 产品舆情与竞品告警")
 st.caption("本地模型优先 · Queue异步解耦 · Chroma记忆 · HTTP工单Mock")
@@ -107,7 +119,7 @@ tab_config, tab_import, tab_incidents, tab_feedback, tab_eval = st.tabs(
 with tab_config:
     col_a, col_b = st.columns(2)
     with col_a:
-        own_product = st.text_input("自家产品", "星河App")
+        own_product = st.text_input("自家产品", "Wallpaper Engine" if live_mode else "星河App", disabled=live_mode, key=f"own_{live_mode}")
         competitor_a = st.text_input("竞品A", "远航App")
         competitor_b = st.text_input("竞品B", "光速App")
         competitor_url_a = st.text_input("竞品A公开公告URL（可空）")
@@ -116,6 +128,7 @@ with tab_config:
         llm_label = st.selectbox(
             "模型模式",
             ["自动：Ollama可用则调用，否则规则回退", "只用Ollama", "只用规则回退"],
+            index=1 if live_mode else 0, key=f"llm_{live_mode}", disabled=live_mode,
         )
         llm_mode = {
             "自动：Ollama可用则调用，否则规则回退": "auto",
@@ -135,20 +148,45 @@ with tab_config:
 
     product_config = ProductConfig(
         own_product=own_product,
-        competitors=[competitor_a, competitor_b],
+        competitors=[] if live_mode else [competitor_a, competitor_b],
         competitor_urls=[url for url in [competitor_url_a, competitor_url_b] if url],
     )
     st.success("配置仅作用于本次页面会话；密钥不会显示在报告中。")
+    from signalguard.product_profiles import profile_for
+    active_profile = profile_for(own_product)
+    st.caption(f"产品规则：{active_profile.name}@{active_profile.version}；核心功能：{'、'.join(active_profile.core_features)}")
 
 with tab_import:
     st.subheader("真实Steam评论（单一产品）")
+    if live_mode and st.button("读取最近一次真实监控结果（含定时任务）"):
+        import sqlite3
+        from signalguard.models import RunReport
+        database = PROJECT_ROOT / "data/runtime/steam-wallpaper/signalguard.db"
+        if not database.exists():
+            st.info("尚未采集或分析真实评论。")
+        else:
+            connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+            try:
+                row = connection.execute(
+                    "SELECT report_json FROM run_snapshots WHERE report_json IS NOT NULL ORDER BY created_at DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    st.session_state.report = RunReport.model_validate_json(row[0])
+                    st.success("已读取持久化结果；本次操作未调用模型。")
+                else:
+                    st.info("已采集，但还没有完成的分析结果。")
+            except sqlite3.OperationalError as exc:
+                st.warning(f"暂时无法读取分析结果：{exc}")
+            finally:
+                connection.close()
     steam_app_id = st.number_input(
         "Steam App ID",
         min_value=1,
         value=431960,
+        disabled=live_mode,
         help="431960是Wallpaper Engine示例；请改为你的产品ID。产品名使用上方配置。",
     )
-    if st.button("采集最新评论并批量分析"):
+    if st.button("采集最新评论并批量分析", disabled=not live_mode):
         try:
             service = _service_holder().get(
                 _settings(
@@ -161,7 +199,7 @@ with tab_import:
             )
             st.session_state.service = service
             with st.spinner(
-                "独立Worker正在采集并分析；首次最多100条，后续使用增量水位"
+                "采集最多100条/页；每次分析最多20条待处理评论，其余保留在队列"
             ):
                 result = service.collect(int(steam_app_id), product_config.own_product)
             st.json(result.get("collection", {}))
@@ -186,7 +224,7 @@ with tab_import:
     )
     uploaded = st.file_uploader("上传CSV", type=["csv"])
     load_col, sample_col = st.columns(2)
-    if load_col.button("读取上传CSV", disabled=uploaded is None):
+    if load_col.button("读取上传CSV", disabled=uploaded is None or live_mode):
         try:
             items, errors = load_review_csv(
                 uploaded.getvalue(),
@@ -199,14 +237,14 @@ with tab_import:
                 st.warning("\n".join(errors[:10]))
         except Exception as exc:
             st.error(str(exc))
-    if sample_col.button("直接载入120条示例数据"):
+    if sample_col.button("直接载入120条示例数据", disabled=live_mode):
         st.session_state["items"] = build_sample_items()
         st.success("示例数据已载入")
 
     st.subheader("补充竞品公告")
     paste_a = st.text_area(f"{competitor_a} 公告正文（可粘贴）")
     paste_b = st.text_area(f"{competitor_b} 公告正文（可粘贴）")
-    if st.button("读取URL并加入粘贴公告"):
+    if st.button("读取URL并加入粘贴公告", disabled=live_mode):
         additions: list[RawItem] = []
         for product, url, pasted in [
             (competitor_a, competitor_url_a, paste_a),

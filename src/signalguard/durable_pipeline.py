@@ -14,6 +14,7 @@ from .ingestion import freeze_items, deduplicate_items, make_semantic_chunks
 from .models import *
 from .agents import TriageAgent
 from .policy import PolicyChoice
+from .product_profiles import profile_for, noise_reason
 
 
 class SignalGuardPipeline(BasePipeline):
@@ -24,6 +25,8 @@ class SignalGuardPipeline(BasePipeline):
         self.runtime.store = self.store
         self.run_lock = asyncio.Lock()
         self.bus.journal = self.journal
+        self.base_prompts = {id(a): a.SYSTEM_PROMPT for a in
+                             (self.triage_agent, self.evidence_agent, self.decision_agent)}
 
     async def shutdown(self):
         if self._closed:
@@ -111,7 +114,7 @@ class SignalGuardPipeline(BasePipeline):
             try:
                 self.triage_agent.compiler.compile_triage_context(
                     items,
-                    ChunkInsightBatch.model_json_schema(),
+                    ChunkInsightDraftBatch.model_json_schema(),
                     system_prompt=self.triage_agent.SYSTEM_PROMPT,
                     skill_text=self.triage_agent.skill.prompt_fragment(),
                 )
@@ -187,7 +190,11 @@ class SignalGuardPipeline(BasePipeline):
         trace_id = "trace-" + digest(run)[:20]
         clean, _ = deduplicate_items(items)
         clean = freeze_items(clean)
+        profile = profile_for(product_config.own_product)
+        for agent in (self.triage_agent, self.evidence_agent, self.decision_agent):
+            agent.SYSTEM_PROMPT = self.base_prompts[id(agent)] + (profile.prompt() if profile.name != "generic" else "")
         config = {
+            "product_profile": profile.model_dump(mode="json"),
             "product_config": product_config.model_dump(mode="json"),
             "model": self.settings.model,
             "context_window": self.settings.context_window,
@@ -239,7 +246,17 @@ class SignalGuardPipeline(BasePipeline):
 
             def chunk():
                 self._set_run(run, RunState.CHUNKED)
-                chunks = self._bounded_chunks(clean)
+                excluded = {x.id: noise_reason(x.product, x.text) for x in clean if noise_reason(x.product, x.text)}
+                self.runtime._trace(TraceEvent(
+                    trace_id=trace_id, run_trace_id=trace_id, batch_id=run,
+                    stage="InputQualityGate", status="completed", duration_ms=0,
+                    model="deterministic-python", output_json={
+                        "profile": profile.name, "version": profile.version,
+                        "input_count": len(clean), "excluded": excluded,
+                        "kept_count": len(clean) - len(excluded),
+                        "raw_evidence_retained": True,
+                    }))
+                chunks = self._bounded_chunks([x for x in clean if x.id not in excluded])
                 self.store.save_chunks(chunks)
                 return [x.model_dump(mode="json") for x in chunks]
 

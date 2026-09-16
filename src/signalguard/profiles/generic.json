@@ -1,0 +1,6 @@
+{
+  "name": "generic", "version": "1.0", "products": [],
+  "core_features": ["支付", "登录", "数据", "隐私"],
+  "require_review_for_high": false,
+  "instructions": "通用回归场景。负面情绪不是高严重度的充分条件。"
+}

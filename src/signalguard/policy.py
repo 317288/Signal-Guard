@@ -142,12 +142,8 @@ class LinUCBPolicy:
         similarity = pack.duplicate_probability
         conflict = 1.0 if pack.has_conflict else 0.0
         confidence = candidate.confidence
-        core = 1.0 if candidate.feature in {
-            FeatureType.PAYMENT,
-            FeatureType.LOGIN,
-            FeatureType.DATA,
-            FeatureType.PRIVACY,
-        } else 0.0
+        from .product_profiles import profile_for
+        core = 1.0 if candidate.feature in profile_for(candidate.product).core_features else 0.0
         return [
             negative,
             volume,

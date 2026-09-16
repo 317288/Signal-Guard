@@ -143,8 +143,8 @@ class RemoteService:
     def collect(self, app_id, product):
         return self._call("collect", app_id=app_id, product=product)
 
-    def collect_pending(self, app_id, product):
-        return self._call("collect_pending", app_id=app_id, product=product)
+    def collect_pending(self, app_id, product, limit=20):
+        return self._call("collect_pending", app_id=app_id, product=product, limit=limit)
 
 
 class PipelineServiceHolder:

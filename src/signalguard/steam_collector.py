@@ -60,6 +60,7 @@ class SteamCollector:
             "received": 0,
             "inserted": 0,
             "unchanged": 0,
+            "outside_window": 0,
             "invalid": 0,
             "bootstrap": False,
             "backlog": False,
@@ -100,6 +101,7 @@ class SteamCollector:
                         updated = float(review["timestamp_updated"])
                         timestamps.append(updated)
                         if watermark is not None and updated < watermark - 300:
+                            stats["outside_window"] += 1
                             continue
                         record_id = str(review["recommendationid"])
                         author = str(review.get("author", {}).get("steamid", ""))
@@ -186,8 +188,16 @@ def main():
     parser.add_argument("--app-id", type=int, required=True)
     parser.add_argument("--product", required=True)
     parser.add_argument("--collect-only", action="store_true")
+    parser.add_argument("--db-path")
+    parser.add_argument("--chroma-path")
+    parser.add_argument("--llm-mode", choices=["ollama", "rules", "auto"])
+    parser.add_argument("--analysis-limit", type=int, default=20)
     args = parser.parse_args()
-    settings = Settings.from_env()
+    if not 1 <= args.analysis_limit <= 100:
+        parser.error("--analysis-limit must be 1..100")
+    settings = Settings.from_env(db_path=args.db_path, chroma_path=args.chroma_path,
+                                 llm_mode=args.llm_mode, allow_real_alerts=False,
+                                 policy_mode="fixed")
     journal = Journal(settings.db_path)
     try:
         result = SteamCollector(journal).collect(args.app_id, args.product)
@@ -195,7 +205,12 @@ def main():
     finally:
         journal.close()
     if not args.collect_only:
-        print(RemoteService(settings).collect_pending(args.app_id, args.product))
+        result = RemoteService(settings).collect_pending(args.app_id, args.product, limit=args.analysis_limit)
+        # Full report remains in SQLite; avoid printing personal review content.
+        report = result.get("report")
+        print(json.dumps({"analysis": "completed" if report else "no_pending",
+                          "batch_id": report.get("batch_id") if report else None,
+                          "decisions": len(report.get("decisions", [])) if report else 0}))
 
 
 if __name__ == "__main__":

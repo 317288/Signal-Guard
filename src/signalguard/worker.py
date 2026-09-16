@@ -144,9 +144,12 @@ def create_app(token: str, runtime_dir=None):
                         )
                     # Deterministic run ID provides crash-safe delivery without
                     # marking inbox records consumed before the run commits.
+                    limit = int(args.get("limit", 20))
+                    if not 1 <= limit <= 100:
+                        raise ValueError("analysis limit must be 1..100")
                     rows = journal.db.execute(
-                        "SELECT * FROM ingestion_inbox WHERE source_key=? AND status='pending' ORDER BY revision_id LIMIT 100",
-                        (f"steam:{args['app_id']}",),
+                        "SELECT * FROM ingestion_inbox WHERE source_key=? AND status='pending' ORDER BY rowid LIMIT ?",
+                        (f"steam:{args['app_id']}", limit),
                     ).fetchall()
                     if rows:
                         old_runs = {r["run_id"] for r in rows if r["run_id"]}

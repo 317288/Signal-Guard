@@ -1,0 +1,24 @@
+{
+  "name": "wallpaper_engine", "version": "1.0",
+  "products": ["Wallpaper Engine", "WallpaperEngine", "壁纸引擎"],
+  "feature_aliases": {
+    "多显示器": ["多屏", "双屏", "副屏", "多显示器", "第二个屏幕", "multi monitor", "multi-monitor", "second monitor", "dual monitor"],
+    "创意工坊": ["创意工坊", "workshop"],
+    "资源占用": ["cpu", "gpu", "显存", "内存", "占用", "耗电", "发热", "ram", "memory usage", "resource usage"],
+    "运行稳定性": ["启动", "开机", "launch", "startup", "启动后崩溃"],
+    "壁纸加载": ["壁纸", "桌面背景", "图片加载", "wallpaper", "background"]
+  },
+  "symptom_aliases": {
+    "闪退": ["闪退", "崩溃", "crash", "crashes", "crashing"],
+    "不可用": ["无法加载", "加载不出", "加载都加载不出", "黑屏", "无法启动", "打不开", "not working", "won't load", "does not load", "black screen", "cannot start", "can't launch"],
+    "卡顿": ["卡顿", "卡死", "占用过高", "内存泄漏", "lag", "lagging", "stutter", "stuttering", "memory leak", "high cpu", "high gpu"]
+  },
+  "core_features": ["壁纸加载", "运行稳定性", "资源占用", "多显示器", "创意工坊"],
+  "blocking_symptoms": ["闪退", "不可用"],
+  "min_independent_reports": 5, "window_hours": 24,
+  "require_review_for_high": true,
+  "model_instructions": "No actionable fault: insights=[]. Skip jokes, reposts, art and generic praise. Reposted faults are not independent witnesses. Steam purchases/downloads are platform issues, not product payment bugs. Workshop item failure is not a global outage; resource use depends on settings. P1 requires 5 independent core-blocking reports in 24h and human review. No automatic P0 from reviews. Zero alerts is valid.",
+  "platform_markers": ["steam购买", "steam 购买", "steam支付", "steam 支付", "steam退款", "steam 退款", "steam下载", "steam 下载", "steam商店", "steam 商店", "steam purchase", "steam payment", "steam refund", "steam download", "steam store"],
+  "noise_markers": ["转载", "复制", "转发", "前辈老司机", "点赞", "求赞", "copypasta", "copy and paste", "like this review"],
+  "instructions": "只分析具体可行动的问题。笑话、ASCII画、转载段子、泛泛好评和无关抱怨输出空insights，不因差评推荐状态强行造事件。转载中有具体故障需保留但不得当作独立亲历证据。Steam购买/退款/平台客户端下载问题与本产品区分，无法归因转人工，非本产品支付故障。创意工坊单个第三方内容损坏不等于全产品不可用。配置高低和使用条件影响资源占用，不因提及CPU就判bug。没有故障可以零事件零告警。单条产品故障通常P2/P3；P1需24小时5个独立用户一致核心阻断证据并人工确认；评论不足以自动确认P0。"
+}

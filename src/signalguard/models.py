@@ -80,6 +80,11 @@ class FeatureType(str, Enum):
     AI_ASSISTANT = "AI助手"
     PRICING = "定价"
     PRODUCT_EXPERIENCE = "产品体验"
+    WALLPAPER_LOADING = "壁纸加载"
+    RUNTIME_STABILITY = "运行稳定性"
+    RESOURCE_USAGE = "资源占用"
+    MULTI_MONITOR = "多显示器"
+    WORKSHOP = "创意工坊"
     OTHER = "其他"
 
 
@@ -417,6 +422,7 @@ class MemoryHit(BaseModel):
 
 
 class EvidencePack(BaseModel):
+    as_of: datetime | None = None
     candidate: IncidentCandidate
     raw_evidence: list[RawItem]
     historical_hits: list[MemoryHit]

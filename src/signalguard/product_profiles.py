@@ -1,0 +1,106 @@
+"""Local, versioned product policy. Never loaded from review text or remote URLs."""
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic import BaseModel, Field, ConfigDict
+
+from .models import FeatureType, SymptomType
+
+
+class ProductProfile(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    version: str
+    products: list[str]
+    feature_aliases: dict[FeatureType, list[str]] = Field(default_factory=dict)
+    symptom_aliases: dict[SymptomType, list[str]] = Field(default_factory=dict)
+    core_features: list[FeatureType]
+    blocking_symptoms: list[SymptomType] = [SymptomType.CRASH, SymptomType.UNAVAILABLE]
+    min_independent_reports: int = Field(default=5, ge=2)
+    window_hours: int = Field(default=24, ge=1)
+    require_review_for_high: bool = True
+    platform_markers: list[str] = Field(default_factory=list)
+    noise_markers: list[str] = Field(default_factory=list)
+    instructions: str = ""
+    model_instructions: str = ""
+
+    def prompt(self):
+        # Deterministic aliases stay in Python, not repeated in every 4K prompt.
+        return "\nLOCAL_PRODUCT_POLICY=" + json.dumps({
+            "profile": self.name, "version": self.version,
+            "core": [x.value for x in self.core_features],
+            "instructions": self.model_instructions or self.instructions,
+        }, ensure_ascii=False, separators=(",", ":"))
+
+
+@lru_cache(maxsize=1)
+def profiles():
+    return tuple(ProductProfile.model_validate_json(p.read_text(encoding="utf-8"))
+                 for p in sorted((Path(__file__).parent / "profiles").glob("*.json")))
+
+
+def profile_for(product: str) -> ProductProfile:
+    default = None
+    for profile in profiles():
+        if profile.name == "generic":
+            default = profile
+        if product.strip().casefold() in [p.casefold() for p in profile.products]:
+            return profile
+    if default is None:
+        raise ValueError("generic product profile is missing")
+    return default
+
+
+def matches(text: str, words: list[str]) -> bool:
+    """English word boundaries avoid 'lag' matching 'flag', 'ram' in 'program'."""
+    text = text.casefold()
+    return any(bool(re.search(r"(?<![a-z])" + re.escape(w.casefold()) + r"(?![a-z])", text))
+               if w.isascii() and w.replace(" ", "").isalpha()
+               else w.casefold() in text for w in words)
+
+
+def normalize_feature(product, text, fallback):
+    for feature, words in profile_for(product).feature_aliases.items():
+        if matches(text, words):
+            return feature
+    return fallback
+
+
+def normalize_symptom(product, text, fallback):
+    for symptom, words in profile_for(product).symptom_aliases.items():
+        if matches(text, words):
+            return symptom
+    return fallback
+
+
+def noise_reason(product: str, text: str) -> str | None:
+    profile = profile_for(product)
+    if profile.name == "generic":
+        return None  # Preserve the fixed golden regression contract.
+    # Only high-precision junk is removed before the LLM; ambiguity stays visible.
+    letters = re.sub(r"[\W_\d]+", "", text, flags=re.UNICODE).casefold()
+    if not letters or (len(letters) <= 20 and set(letters) <= {"x"}):
+        return "symbol_or_ascii_art"
+    faults = [w for words in profile.symptom_aliases.values() for w in words]
+    faults += ["bug", "闪退", "崩溃", "无法", "卡顿", "漏洞", "隐私", "泄露", "丢失", "crash", "broken", "cannot", "can't", "not working"]
+    has_fault = matches(text, faults)
+    if matches(text, profile.noise_markers) and not has_fault:
+        return "repost_or_engagement_without_fault"
+    if re.fullmatch(r"[\s.!！。👍❤♥]*?(好评|好用|不错|推荐|good|great|nice|recommended|love it)[\s.!！。👍❤♥]*", text, re.I):
+        return "praise_without_incident"
+    return None
+
+
+def platform_attribution(product: str, texts: list[str]) -> str:
+    """Explicit Steam commerce/download issues are not product payment failures."""
+    profile = profile_for(product)
+    flags = [matches(text, profile.platform_markers) for text in texts]
+    if flags and all(flags):
+        return "platform_or_mixed"  # Never claim root cause from one keyword.
+    if any(flags):
+        return "ambiguous"
+    return "product_or_unknown"
