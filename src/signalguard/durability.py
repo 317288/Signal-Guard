@@ -129,8 +129,21 @@ class Journal:
           job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, request_json TEXT NOT NULL,
           state TEXT NOT NULL DEFAULT 'pending', result_json TEXT, error TEXT,
           created_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS monitor_rounds(
+          run_id TEXT PRIMARY KEY, source_key TEXT NOT NULL, created_at REAL NOT NULL,
+          state TEXT NOT NULL, request_json TEXT NOT NULL, progress_json TEXT NOT NULL DEFAULT '{}',
+          error TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS review_map_cache(
+          revision_id TEXT NOT NULL, contract_hash TEXT NOT NULL, output_json TEXT NOT NULL,
+          source_run_id TEXT NOT NULL, completed_at REAL NOT NULL, reason TEXT NOT NULL DEFAULT '',
+          PRIMARY KEY(revision_id,contract_hash));
         """
         )
+        self.db.commit()
+        columns = {r[1] for r in self.db.execute('PRAGMA table_info(collection_state)')}
+        for name in ('coverage_since', 'scan_floor', 'last_complete_at', 'scan_invalid'):
+            if name not in columns:
+                self.db.execute(f'ALTER TABLE collection_state ADD COLUMN {name} REAL')
         self.db.commit()
         if "recovery_status" not in {
             row[1] for row in self.db.execute("PRAGMA table_info(run_snapshots)")

@@ -291,6 +291,7 @@ class ContextCompiler:
                     "feature": candidate.feature.value,
                     "symptom": candidate.symptom.value,
                     "count": candidate.occurrence_count,
+                    "independent_count": candidate.independent_count,
                 },
                 "task": "判断重复概率、证据冲突、充分性；引用实际看到的ID",
             },
@@ -329,6 +330,13 @@ class ContextCompiler:
                     )
 
     def compile_decision_context(self, pack, output_schema, **kwargs):
+        from .product_profiles import profile_for
+        profile = profile_for(pack.candidate.product)
+        rules = '无证据禁止告警；安全两条至少P1人工复核；核心故障5条P1，10条P0；单条模糊最多P2。'
+        if profile.name != 'generic':
+            rules = (f'使用independent_count而不是原始评论条数；{profile.window_hours}小时内'
+                     f'{profile.min_independent_reports}个独立核心阻断报告才考虑P1并人工复核。'
+                     '平台归因、转载和不足证据不升级；评论不自动证明P0；允许零告警。')
         required = json.dumps(
             {
                 "candidate": {
@@ -338,12 +346,15 @@ class ContextCompiler:
                     "feature": pack.candidate.feature.value,
                     "symptom": pack.candidate.symptom.value,
                     "count": pack.candidate.occurrence_count,
+                    "independent_count": pack.candidate.independent_count,
                     "version": pack.candidate.version,
                 },
                 "duplicate_probability": pack.duplicate_probability,
                 "has_conflict": pack.has_conflict,
                 "sufficient": pack.sufficient,
-                "rules": "无证据禁止告警；安全两条至少P1人工复核；核心故障5条P1，10条P0；单条模糊最多P2。",
+                "rules": rules,
+                "window_complete": pack.window_complete,
+                "as_of": pack.as_of.isoformat() if pack.as_of else None,
             },
             ensure_ascii=False,
         )

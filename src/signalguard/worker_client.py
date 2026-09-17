@@ -79,7 +79,7 @@ class RemoteService:
         settings = self.settings.model_dump(mode="json")
         settings["db_path"] = str(self.settings.db_path.resolve())
         settings["chroma_path"] = str(self.settings.chroma_path.resolve())
-        with httpx.Client(trust_env=False, timeout=7200) as client:
+        with httpx.Client(trust_env=False, timeout=4 * 3600) as client:
             response = client.post(
                 f"http://127.0.0.1:{PORT}/rpc",
                 headers={"Authorization": f"Bearer {self.token}"},
@@ -141,10 +141,19 @@ class RemoteService:
         return self._call("audit_chain", batch_id=batch_id, candidate_id=candidate_id)
 
     def collect(self, app_id, product):
+        self._require_window_worker()
         return self._call("collect", app_id=app_id, product=product)
 
     def collect_pending(self, app_id, product, limit=20):
+        self._require_window_worker()
         return self._call("collect_pending", app_id=app_id, product=product, limit=limit)
+
+    def _require_window_worker(self):
+        with httpx.Client(trust_env=False, timeout=5) as client:
+            r = client.get(f'http://127.0.0.1:{PORT}/health', headers={'Authorization': f'Bearer {self.token}'})
+            r.raise_for_status()
+            if 'window-monitor-v1' not in r.json().get('capabilities', []):
+                raise RuntimeError('旧版独立Worker仍在运行；请先完成当前任务并重启Worker，不能用旧20条逻辑执行窗口监控')
 
 
 class PipelineServiceHolder:

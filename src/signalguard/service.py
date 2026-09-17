@@ -69,6 +69,16 @@ class PipelineService:
             future.cancel()
             raise
 
+    def monitor(self, app_id, product, group_size=20):
+        from .monitoring import run_round
+        future = asyncio.run_coroutine_threadsafe(
+            run_round(self.pipeline, app_id, product, group_size), self.loop)
+        try:
+            return future.result(timeout=4 * 3600 - 120)
+        except TimeoutError:
+            future.cancel()
+            raise
+
     def record_feedback(
         self, decision: AlertDecision, label: FeedbackLabel, comment: str = ""
     ):

@@ -87,10 +87,60 @@ def _service_holder() -> PipelineServiceHolder:
     return PipelineServiceHolder()
 
 
+@st.cache_resource
+def _monitor_executor():
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix='monitor-ui')
+
+
+@st.fragment(run_every='3s')
+def _monitor_progress():
+    from signalguard.monitoring import read_status
+    try:
+        status = read_status(PROJECT_ROOT / 'data/runtime/steam-wallpaper/signalguard.db')
+        cols = st.columns(3)
+        cols[0].metric('累计采集版本数', status.get('stored_revisions', 0))
+        cols[1].metric('已处理版本数', status.get('analyzed', 0))
+        cols[2].metric('待处理版本数', status.get('pending', 0))
+        if status.get('run_id'):
+            p = status.get('progress', {})
+            st.write(f"本轮状态：{status['state']}；已完成Map：{p.get('completed',0)}/{p.get('total','待确定')}；"
+                     f"进度分组：{p.get('group',0)}/{p.get('groups','待确定')}；缓存复用：{p.get('cache_reused',0)}")
+            if p.get('total'):
+                st.progress(min(1., p.get('completed',0)/p['total']))
+            st.caption('计数按评论版本；同一评论的更新只保留最新版本参与窗口聚合。')
+            if not status.get('window_complete'):
+                st.warning('本轮采集窗口覆盖尚未确认完整；零事件不能解释成产品没有问题。')
+            if status.get('error'):
+                st.error(status['error'])
+        future = st.session_state.get('monitor_future')
+        if future is not None and future.done():
+            st.session_state['monitor_future'] = None
+            try:
+                from signalguard.models import RunReport
+                result = future.result()
+                st.session_state.report = RunReport.model_validate(result['report'])
+                st.session_state['monitor_error'] = ''
+            except Exception as exc:
+                st.session_state['monitor_error'] = str(exc)
+            st.rerun(scope='app')
+        if st.session_state.get('monitor_error'):
+            st.error(st.session_state['monitor_error'])
+    except Exception as exc:
+        st.caption(f'监控进度暂不可读：{exc}')
+
+
 _init_state()
 
 workspace_label = st.radio("数据工作区", ["固定回归：示例与CSV", "真实监控：Wallpaper Engine"], horizontal=True)
 live_mode = workspace_label.startswith("真实")
+ui_monitor_busy = bool(st.session_state.get('monitor_future') and not st.session_state['monitor_future'].done())
+if live_mode:
+    from signalguard.monitoring import read_status
+    try:
+        ui_monitor_busy = ui_monitor_busy or read_status(PROJECT_ROOT/'data/runtime/steam-wallpaper/signalguard.db').get('state') == 'running'
+    except Exception:
+        pass
 if st.session_state.get("workspace_label") != workspace_label:
     for name in ("report", "service", "evaluation", "qwen_evaluation"):
         st.session_state[name] = None
@@ -106,7 +156,7 @@ with st.sidebar:
     st.write("Python应用：已启动")
     st.write("默认模型：qwen2.5:7b-instruct-q4_K_M")
     st.info("“规则回退”无需 Ollama，适合先验证完整业务流程。")
-    if st.session_state.service is not None:
+    if st.session_state.service is not None and not live_mode:
         try:
             st.json(st.session_state.service.operational_snapshot(), expanded=False)
         except Exception as exc:
@@ -158,6 +208,8 @@ with tab_config:
 
 with tab_import:
     st.subheader("真实Steam评论（单一产品）")
+    if live_mode:
+        _monitor_progress()
     if live_mode and st.button("读取最近一次真实监控结果（含定时任务）"):
         import sqlite3
         from signalguard.models import RunReport
@@ -186,7 +238,8 @@ with tab_import:
         disabled=live_mode,
         help="431960是Wallpaper Engine示例；请改为你的产品ID。产品名使用上方配置。",
     )
-    if st.button("采集最新评论并批量分析", disabled=not live_mode):
+    monitor_future = st.session_state.get('monitor_future')
+    if st.button("立即执行一轮监控", disabled=not live_mode or (monitor_future is not None and not monitor_future.done())):
         try:
             service = _service_holder().get(
                 _settings(
@@ -198,18 +251,11 @@ with tab_import:
                 )
             )
             st.session_state.service = service
-            with st.spinner(
-                "采集最多100条/页；每次分析最多20条待处理评论，其余保留在队列"
-            ):
-                result = service.collect(int(steam_app_id), product_config.own_product)
-            st.json(result.get("collection", {}))
-            if result.get("report"):
-                from signalguard.models import RunReport
-
-                st.session_state.report = RunReport.model_validate(result["report"])
-                st.success("真实评论分析完成，可到事件与反馈页查看")
-            else:
-                st.info("没有待分析的新评论")
+            st.session_state['monitor_error'] = ''
+            st.session_state.report = None
+            st.session_state['monitor_future'] = _monitor_executor().submit(service.collect, int(steam_app_id), product_config.own_product)
+            st.info('已启动：自动处理本轮全部待办，再统一聚合24小时窗口；每20条仅是进度分组。')
+            st.rerun()
         except Exception as exc:
             st.error(str(exc))
     st.caption(
@@ -311,7 +357,7 @@ with tab_import:
                     f"{report.elapsed_seconds:.2f}s；FSM={report.final_state.value}"
                 )
 
-    if st.session_state.service is not None:
+    if st.session_state.service is not None and not ui_monitor_busy:
         recoverable = st.session_state.service.recoverable_runs()
         if recoverable:
             with st.expander("未完成运行与恢复"):
@@ -332,13 +378,38 @@ with tab_incidents:
         st.info("请先在“数据与分析”中运行一次分析。")
     else:
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("导入", report.imported_count)
+        m1.metric("本轮输入（含窗口复用）", report.imported_count)
         m2.metric("去重后", report.deduplicated_count)
         m3.metric("语义切片", report.chunk_count)
         m4.metric("事件", len(report.decisions))
+        if report.monitoring:
+            st.write(f"24小时窗口评论数：{report.monitoring.get('window_items',0)}；"
+                     f"本轮初始待处理：{report.monitoring.get('pending_at_start',0)}；"
+                     f"Map缓存复用：{report.monitoring.get('cache_reused',0)}")
+            st.caption(f"窗口：{report.monitoring.get('window_start')} 至 {report.monitoring.get('as_of')}")
+            if not report.monitoring.get('window_complete'):
+                st.warning('窗口覆盖不完整，本报告不能作为无故障结论。')
+        if live_mode:
+            with st.expander('人工审核：查看本轮全部输入原文（包括未形成事件的评论）'):
+                import sqlite3
+                audit_db = PROJECT_ROOT / 'data/runtime/steam-wallpaper/signalguard.db'
+                with sqlite3.connect(audit_db.as_uri()+'?mode=ro', uri=True) as audit_connection:
+                    audit_row = audit_connection.execute('SELECT input_json FROM run_snapshots WHERE run_id=?', (report.batch_id,)).fetchone()
+                audit_items = json.loads(audit_row[0]) if audit_row else []
+                if audit_items:
+                    selected = st.selectbox('选择评论（按本轮快照，不混入其他批次）', range(len(audit_items)),
+                                            format_func=lambda i: f"{i+1}. Steam ID {audit_items[i].get('source_record_id','')}", key=report.batch_id)
+                    raw = audit_items[selected]
+                    st.write({'证据ID': raw['id'], '发布时间': raw['created_at'], '更新时间': raw.get('updated_at'), '来源': raw.get('url')})
+                    st.code(raw['text'], language=None)
+                    linked = [c.summary for c in report.candidates if raw['id'] in c.evidence_ids]
+                    st.write(linked or '未形成最终候选；可能为窗口外、噪声、空提取或门槛过滤，不等于人工确认无问题。')
         st.subheader("可审计执行轨迹")
-        st.json(summarize_agent_traces(report.traces), expanded=False)
-        if st.session_state.service is not None:
+        trace_summary = summarize_agent_traces(report.traces)
+        trace_summary['trace_records'] = trace_summary.pop('total_calls', 0)
+        st.json(trace_summary, expanded=False)
+        st.caption('trace_records 是审计记录数，不是模型请求次数；MapCacheReuse 不调用模型。')
+        if st.session_state.service is not None and not live_mode:
             st.dataframe(
                 st.session_state.service.run_transitions(report.batch_id),
                 use_container_width=True,
@@ -387,7 +458,7 @@ with tab_incidents:
                     )
                 else:
                     st.caption("本次没有命中可用历史证据。")
-                if st.session_state.service is not None:
+                if st.session_state.service is not None and not ui_monitor_busy:
                     with st.expander("完整调用级审计链"):
                         chain = st.session_state.service.audit_chain(
                             report.batch_id, pack.candidate.candidate_id
@@ -414,7 +485,9 @@ with tab_incidents:
 
 with tab_feedback:
     report = st.session_state.report
-    service = st.session_state.service
+    service = None if ui_monitor_busy else st.session_state.service
+    if ui_monitor_busy:
+        st.info('监控仍在运行。原文和进度可查看，反馈写入与远程审计查询待本轮完成后开放。')
     if report is None or service is None:
         st.info("完成一次分析后可提交反馈。")
     else:

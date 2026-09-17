@@ -367,6 +367,7 @@ class ChunkBatch(BaseModel):
 
 
 class IncidentCandidate(BaseModel):
+    independent_count: int | None = Field(default=None, ge=0)
     candidate_id: str
     product: str
     category: EventType
@@ -422,6 +423,7 @@ class MemoryHit(BaseModel):
 
 
 class EvidencePack(BaseModel):
+    window_complete: bool | None = None
     as_of: datetime | None = None
     candidate: IncidentCandidate
     raw_evidence: list[RawItem]
@@ -701,6 +703,7 @@ class ProductConfig(BaseModel):
 
 
 class RunReport(BaseModel):
+    monitoring: dict[str, Any] = Field(default_factory=dict)
     batch_id: str
     imported_count: int
     deduplicated_count: int

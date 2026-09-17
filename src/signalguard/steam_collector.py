@@ -1,7 +1,7 @@
 """Public Steam reviews -> immutable inbox. No credentials or HTML scraping.
 
 API contract: https://partner.steamgames.com/doc/store/getreviews
-The first page is an explicitly bounded bootstrap, not a complete history.
+Bootstrap pages cover the product's time window, subject to a bounded page cap.
 Subsequent scans retain their cursor until the previous watermark is reached.
 """
 
@@ -64,6 +64,7 @@ class SteamCollector:
             "invalid": 0,
             "bootstrap": False,
             "backlog": False,
+            "window_complete": False,
             "app_id": app_id,
             "product": product,
         }
@@ -89,7 +90,18 @@ class SteamCollector:
             watermark = row["watermark"]
             cursor = row["cursor"] or "*"
             target = row["target"]
-            stats["bootstrap"] = watermark is None
+            from .product_profiles import profile_for
+            window_floor = time.time() - profile_for(product).window_hours * 3600
+            # Old one-page bootstraps have no coverage proof; backfill the window
+            # once, without deleting their stored reviews or immutable revisions.
+            bootstrap = row['coverage_since'] is None
+            if bootstrap and row['scan_floor'] is None:
+                watermark, cursor, target = None, '*', None
+            scan_floor = row['scan_floor']
+            if scan_floor is None:
+                scan_floor = window_floor if watermark is None else watermark - 300
+            stats["bootstrap"] = bootstrap
+            scan_invalid = int(row['scan_invalid'] or 0) if row['scan_floor'] is not None else 0
             for _ in range(max_pages):
                 page = self.fetch(app_id, cursor)
                 reviews = page.get("reviews", [])
@@ -100,7 +112,7 @@ class SteamCollector:
                     try:
                         updated = float(review["timestamp_updated"])
                         timestamps.append(updated)
-                        if watermark is not None and updated < watermark - 300:
+                        if updated < scan_floor:
                             stats["outside_window"] += 1
                             continue
                         record_id = str(review["recommendationid"])
@@ -130,12 +142,18 @@ class SteamCollector:
                 if target is None:
                     target = max(timestamps) if timestamps else (watermark or 0)
                 complete = (
-                    watermark is None
-                    or not reviews
-                    or bool(timestamps and min(timestamps) < watermark - 300)
-                    or not next_cursor
-                    or next_cursor == cursor
+                    not reviews
+                    or bool(timestamps and min(timestamps) < scan_floor)
+                    or (next_cursor == cursor and len(reviews) < 100)
                 )
+                # A missing/stalled cursor on a full page is not proof of coverage.
+                stalled = not next_cursor or next_cursor == cursor
+                coverage = row['coverage_since']
+                valid_scan = scan_invalid + stats['invalid'] == 0
+                if complete and valid_scan:
+                    coverage = scan_floor if coverage is None else min(coverage, scan_floor)
+                elif complete:
+                    coverage = None  # Revisit malformed pages; never certify a gap.
                 # Evidence pages and cursor are one transaction. Network failure
                 # on the next page cannot advance the watermark or lose this page.
                 with self.journal.lock, db:
@@ -147,17 +165,22 @@ class SteamCollector:
                         stats["inserted"] += count
                         stats["unchanged"] += 1 - count
                     db.execute(
-                        "UPDATE collection_state SET watermark=?,cursor=?,target=? WHERE source_key=?",
+                        "UPDATE collection_state SET watermark=?,cursor=?,target=?,scan_floor=?,coverage_since=?,last_complete_at=?,scan_invalid=? WHERE source_key=?",
                         (
-                            target if complete else watermark,
-                            None if complete else next_cursor,
+                            target if complete and valid_scan else watermark,
+                            None if complete else (next_cursor or cursor),
                             None if complete else target,
+                            None if complete else scan_floor,
+                            coverage,
+                            (time.time() if valid_scan else None) if complete else row['last_complete_at'],
+                            0 if complete else scan_invalid + stats['invalid'],
                             key,
                         ),
                     )
                 stats["pages"] += 1
                 stats["backlog"] = not complete
-                if complete:
+                stats['window_complete'] = bool(complete and coverage is not None and coverage <= window_floor and valid_scan)
+                if complete or stalled:
                     break
                 cursor = next_cursor
             stats["status"] = "backlog" if stats["backlog"] else "completed"
@@ -191,10 +214,11 @@ def main():
     parser.add_argument("--db-path")
     parser.add_argument("--chroma-path")
     parser.add_argument("--llm-mode", choices=["ollama", "rules", "auto"])
-    parser.add_argument("--analysis-limit", type=int, default=20)
+    parser.add_argument("--group-size", "--analysis-limit", dest="group_size", type=int, default=20,
+                        help="progress group size; ALL frozen pending reviews are processed")
     args = parser.parse_args()
-    if not 1 <= args.analysis_limit <= 100:
-        parser.error("--analysis-limit must be 1..100")
+    if not 1 <= args.group_size <= 100:
+        parser.error("--group-size must be 1..100")
     settings = Settings.from_env(db_path=args.db_path, chroma_path=args.chroma_path,
                                  llm_mode=args.llm_mode, allow_real_alerts=False,
                                  policy_mode="fixed")
@@ -205,7 +229,7 @@ def main():
     finally:
         journal.close()
     if not args.collect_only:
-        result = RemoteService(settings).collect_pending(args.app_id, args.product, limit=args.analysis_limit)
+        result = RemoteService(settings).collect_pending(args.app_id, args.product, limit=args.group_size)
         # Full report remains in SQLite; avoid printing personal review content.
         report = result.get("report")
         print(json.dumps({"analysis": "completed" if report else "no_pending",

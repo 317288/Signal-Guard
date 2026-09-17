@@ -1,5 +1,7 @@
 # Wallpaper Engine 实时监控与产品配置
 
+> 2026-09-17 已升级为整轮自动处理和24小时窗口Reduce。20现在是内部进度分组，不是单次处理上限。详细日志见 [窗口监控升级](window_monitoring_2026-09-17.md)。下方9月16日验收记录保留为历史，不代表当前待处理条数。
+
 ## 数据边界
 
 - `src/signalguard/profiles/generic.json`：原固定回归业务。原支付、登录等测试不改成壁纸问题。
@@ -41,12 +43,12 @@
   --db-path "./data/runtime/steam-wallpaper/signalguard.db" `
   --chroma-path "./data/runtime/steam-wallpaper/chroma" --collect-only
 
-# 采集并分析最多20条待处理数据
+# 采集并自动处理本轮全部待办，每20条仅显示为一组进度
 & .\.venv\Scripts\python.exe -m signalguard.steam_collector `
   --app-id 431960 --product "Wallpaper Engine" `
   --db-path "./data/runtime/steam-wallpaper/signalguard.db" `
   --chroma-path "./data/runtime/steam-wallpaper/chroma" `
-  --llm-mode ollama --analysis-limit 20
+  --llm-mode ollama --group-size 20
 
 # 回归；不需要 Steam 网络或 Qwen
 & .\.venv\Scripts\python.exe -m pytest -q
@@ -59,16 +61,16 @@ CLI 定时路径固定深度检索、禁止真实飞书发送，避免环境变�
 
 ## 采集限制
 
-- 首次最多100条，按更新时间取样，不是完整历史导入。
+- 首次按更新时间分页，直到覆盖最近24小时或达到20页上限；每页最多100条。旧版没有覆盖证明的单页采集会自动补采一次。
 - 之后按水位与5分钟重叠增量采集，每次最多20页；游标未完成会保留。
-- 单次分析默认20条，其余继续 pending，不丢弃；不是“所有新评论必须在12小时内全部分析完”的 SLA。大流量产品应监测积压并调整频率或数量。
+- 一轮冻结所有待办（含历史积压），自动逐条小上下文提取，再统一聚合24小时窗口；20仅是进度分组。新到数据留下一轮，失败恢复已完成Map，不重新调用模型。单轮4小时保护上限，不承诺任何流量下都能及时清空。
 - 原评论更新生成同 source_record_id 的新不可变 revision；旧原文仍可溯源。没有版本号不编造，没有星级不把推荐值伪造成星级。
 - `outside_window` 表示本页返回但早于增量窗口的记录，不能把这部分叫作当次逐条比较的 unchanged。
 
 ## 12 小时 Windows 任务
 
 安装脚本：`scripts/install_steam_schedule.ps1 -AppId 431960 -Product 'Wallpaper Engine'`。
-独立任务名 `SignalGuard-Steam-431960`；路径固定真实库，Ollama 严格模式，每轮最多20条分析，不需要网页开着。
+独立任务名 `SignalGuard-Steam-431960`；路径固定真实库，Ollama 严格模式，每轮自动处理冻结的全部待办，不需要网页开着。
 当前 Windows 用户需登录、电脑开机联网、Ollama 可用。保留 Windows 默认电源保护：电池供电时不启动、转为电池时停止，所以请接通电源。不是云端全天在线服务。
 
 ```powershell

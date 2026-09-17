@@ -535,6 +535,7 @@ class TriageAgent:
         """Keep actionable singletons, but stop vague low-value noise before RAG."""
         if not candidate.evidence_ids:
             return False, "missing_evidence"
+        volume = candidate.occurrence_count if candidate.independent_count is None else candidate.independent_count
         competitor_types = {
             EventType.COMPETITOR_FEATURE,
             EventType.COMPETITOR_RELEASE,
@@ -563,17 +564,17 @@ class TriageAgent:
         if candidate.category in {EventType.BUG, EventType.PERFORMANCE}:
             if candidate.symptom in actionable_symptoms:
                 return True, ""
-            if candidate.occurrence_count >= 2:
+            if volume >= 2:
                 return True, ""
             return False, "non_actionable_singleton"
         if candidate.category == EventType.COMPLAINT:
             # Low-severity experience complaints only become candidates after a
             # repeated signal. This prevents one-off opinions from consuming two
             # additional Agent calls while still surfacing a real complaint trend.
-            if candidate.occurrence_count >= 3:
+            if volume >= 3:
                 return True, ""
             return False, "low_volume_complaint"
-        if candidate.occurrence_count >= 2:
+        if volume >= 2:
             return True, ""
         return False, "low_value_singleton"
 
@@ -1180,13 +1181,20 @@ def apply_hard_rules(decision: AlertDecision, pack: EvidencePack) -> AlertDecisi
         should_alert = False
         review = True
         reason_suffixes.append("单条模糊证据降级并转人工")
-    if pack.duplicate_probability >= 0.86:
+    if pack.duplicate_probability >= 0.86 and pack.window_complete is None:
         should_alert = False
         reason_suffixes.append("与历史事件高度重复，拦截重复告警")
     fingerprint_source = (
         f"{candidate.product}|{candidate.category.value}|"
         f"{candidate.feature.value}|{candidate.symptom.value}|{candidate.version}"
     )
+    if pack.window_complete is not None:
+        # A low-severity decision must not permanently block a later, independently
+        # corroborated escalation. Same severity remains fingerprint-deduplicated.
+        fingerprint_source += f'|window-monitor|{severity.value}'
+        if not pack.window_complete:
+            review = True
+            reason_suffixes.append('采集窗口尚未覆盖完整，需人工复核；不能据此宣告全局无问题')
     fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()[:24]
     return decision.model_copy(
         update={

@@ -179,11 +179,11 @@ class SignalGuardPipeline(BasePipeline):
                 pending = parts + pending
         return result
 
-    async def run_async(self, items, product_config, *, batch_id=None):
+    async def run_async(self, items, product_config, *, batch_id=None, monitor_context=None):
         async with self.run_lock:
-            return await self._run(items, product_config, batch_id=batch_id)
+            return await self._run(items, product_config, batch_id=batch_id, monitor_context=monitor_context)
 
-    async def _run(self, items, product_config, *, batch_id=None):
+    async def _run(self, items, product_config, *, batch_id=None, monitor_context=None):
         await self.start()
         started = time.perf_counter()
         run = batch_id or f"batch-{uuid4().hex[:12]}"
@@ -225,6 +225,10 @@ class SignalGuardPipeline(BasePipeline):
                 ]
             ),
         }
+        if monitor_context is not None:
+            config['monitor_context'] = monitor_context
+            config['monitor_map_version'] = 'review-map-v1'
+            config['context_compiler_version'] = 'window-context-v1'
         self.journal.snapshot(run, config, [x.model_dump(mode="json") for x in clean])
         snapshot = self.journal.db.execute(
             "SELECT * FROM run_snapshots WHERE run_id=?", (run,)
@@ -232,6 +236,8 @@ class SignalGuardPipeline(BasePipeline):
         if snapshot["report_json"]:
             return RunReport.model_validate_json(snapshot["report_json"])
         as_of = datetime.fromtimestamp(snapshot["created_at"], timezone.utc)
+        if monitor_context is not None:
+            as_of = datetime.fromisoformat(monitor_context['as_of'])
         self.fsm.create(run, trace_id, config)
         trace_start = len(self.runtime.traces)
         try:
@@ -303,14 +309,82 @@ class SignalGuardPipeline(BasePipeline):
                     )
                 )
 
-            partial = await asyncio.gather(
-                *[triage(i, batch) for i, batch in enumerate(batches)]
-            )
+            monitor_stats = {}
+            self._set_run(run, RunState.TRIAGING)
+            if monitor_context is None:
+                partial = await asyncio.gather(
+                    *[triage(i, batch) for i, batch in enumerate(batches)]
+                )
+            else:
+                from .monitoring import progress
+                contract = digest({k: v for k, v in config.items() if k != 'monitor_context'})
+                per_item = {item.id: [] for item in clean}
+                for chunk_item in chunks:
+                    if len(chunk_item.raw_item_ids) != 1:
+                        raise ValueError('monitor Map cache requires one source per chunk')
+                    per_item[chunk_item.raw_item_ids[0]].append(chunk_item)
+                partial = []
+                reused = 0
+                group_size = monitor_context['group_size']
+                window_ids = set(monitor_context['window_ids'])
+                for index, item in enumerate(clean):
+                    saved = self.journal.db.execute(
+                        'SELECT output_json,source_run_id FROM review_map_cache WHERE revision_id=? AND contract_hash=?',
+                        (item.id, contract)).fetchone()
+                    if saved:
+                        result = CandidateBatch.model_validate_json(saved['output_json'])
+                        reused += 1
+                        self.runtime._trace(TraceEvent(
+                            trace_id=trace_id, batch_id=run, run_trace_id=trace_id,
+                            stage='MapCacheReuse', status='completed', duration_ms=0,
+                            model='deterministic-python', output_json={'revision_id': item.id,
+                                'source_run_id': saved['source_run_id'], 'contract_hash': contract}))
+                    else:
+                        # Small serial requests avoid queue deadlines expiring while
+                        # the single 8GB GPU processes a large frozen review cohort.
+                        parts = []
+                        for chunk_item in per_item[item.id]:
+                            parts.append(await triage(chunk_item.chunk_id, [chunk_item]))
+                        result = CandidateBatch(candidates=[c for p in parts for c in p.candidates])
+                        with self.journal.lock, self.journal.db:
+                            self.journal.db.execute(
+                                'INSERT OR REPLACE INTO review_map_cache VALUES(?,?,?,?,?,?)',
+                                (item.id, contract, result.model_dump_json(), run, time.time(),
+                                 noise_reason(item.product, item.text) or 'mapped'))
+                    if item.id in window_ids:
+                        partial.append(result)
+                    progress(self.journal, run, stage='map', total=len(clean), completed=index+1,
+                             group=(index//group_size)+1, groups=(len(clean)+group_size-1)//group_size,
+                             cache_reused=reused, window_items=len(window_ids),
+                             window_complete=monitor_context['window_complete'])
+                monitor_stats = {k: monitor_context[k] for k in ('as_of','window_start','window_complete','superseded_pending')}
+                monitor_stats.update(map_total=len(clean), cache_reused=reused,
+                                     pending_at_start=len(monitor_context['pending_ids']),
+                                     window_items=len(window_ids), group_size=group_size)
+                progress(self.journal, run, stage='reduce', **monitor_stats)
 
             def reduce():
                 merged = self._merge_candidates(
                     [candidate for part in partial for candidate in part.candidates]
                 )
+                if monitor_context is not None:
+                    from .product_profiles import matches
+                    raw_by_id = {x.id: x for x in clean}
+                    for candidate in merged:
+                        authors, texts = set(), set()
+                        independent = 0
+                        for eid in sorted(candidate.evidence_ids):
+                            raw = raw_by_id[eid]
+                            author = raw.author_id or raw.source_record_id or raw.id
+                            text_key = ' '.join(raw.text.casefold().split())
+                            if author in authors or text_key in texts or matches(raw.text, profile.noise_markers):
+                                continue
+                            authors.add(author)
+                            texts.add(text_key)
+                            independent += 1
+                        candidate.independent_count = independent
+                        candidate.confidence = min(.96, max(x.confidence for x in candidate.insights) + .04 * max(0, independent-1))
+                        candidate.summary += f'；独立反馈{independent}条'
                 merged = [
                     candidate.model_copy(
                         update={
@@ -368,6 +442,8 @@ class SignalGuardPipeline(BasePipeline):
                         pack = await self._request_evidence(
                             candidate, strategy, run, trace_id, as_of
                         )
+                        if monitor_context is not None:
+                            pack.window_complete = monitor_context['window_complete']
                         return pack.model_dump(mode="json")
 
                     return EvidencePack.model_validate(
@@ -481,6 +557,7 @@ class SignalGuardPipeline(BasePipeline):
             )
             self._set_run(run, final)
             report = RunReport(
+                monitoring=monitor_stats,
                 batch_id=run,
                 imported_count=len(items),
                 deduplicated_count=len(clean),
@@ -504,8 +581,15 @@ class SignalGuardPipeline(BasePipeline):
                     "UPDATE run_snapshots SET report_json=? WHERE run_id=?",
                     (report.model_dump_json(), run),
                 )
+            if monitor_context is not None:
+                from .monitoring import finish_round, progress
+                finish_round(self.journal, run)
+                progress(self.journal, run, stage='completed', completed=len(clean), total=len(clean))
             return report
         except BaseException as exc:
+            if monitor_context is not None:
+                with self.journal.db:
+                    self.journal.db.execute("UPDATE monitor_rounds SET state='failed',error=? WHERE run_id=?", (str(exc), run))
             if isinstance(exc, asyncio.CancelledError):
                 with self.journal.lock, self.journal.db:
                     self.journal.db.execute(
@@ -524,14 +608,24 @@ class SignalGuardPipeline(BasePipeline):
                 "blocked_version: no immutable v2 checkpoint for legacy run"
             )
         config = json.loads(row["config_json"])
+        if config.get('monitor_context'):
+            with self.journal.db:
+                self.journal.db.execute("UPDATE monitor_rounds SET state='running',error='' WHERE run_id=?", (batch_id,))
         return await self.run_async(
             [RawItem.model_validate(x) for x in json.loads(row["input_json"])],
             ProductConfig.model_validate(config["product_config"]),
             batch_id=batch_id,
+            monitor_context=config.get('monitor_context'),
         )
 
     async def recover(self):
         self.journal.recover_interrupted()
+        from .monitoring import finish_round, run_round
+        # Crash after saving the report but before committing inbox completion.
+        for row in self.journal.db.execute(
+            "SELECT m.run_id FROM monitor_rounds m JOIN run_snapshots r ON m.run_id=r.run_id "
+            "WHERE m.state!='completed' AND r.report_json IS NOT NULL").fetchall():
+            finish_round(self.journal, row['run_id'])
         rows = self.journal.db.execute(
             "SELECT run_id FROM run_snapshots WHERE report_json IS NULL AND recovery_status NOT IN ('cancelled','permanent_failure','blocked_version') ORDER BY created_at"
         ).fetchall()
@@ -568,6 +662,17 @@ class SignalGuardPipeline(BasePipeline):
                             row["run_id"],
                         ),
                     )
+
+        # Crash between freezing a cohort and creating its pipeline snapshot.
+        for row in self.journal.db.execute(
+            "SELECT m.request_json FROM monitor_rounds m LEFT JOIN run_snapshots r ON m.run_id=r.run_id "
+            "WHERE m.state!='completed' AND r.run_id IS NULL").fetchall():
+            request = json.loads(row[0])
+            try:
+                await run_round(self, request['app_id'], request['product'], request['group_size'])
+            except Exception:
+                import logging
+                logging.exception('monitor round recovery failed; frozen inputs retained')
 
     def record_feedback(self, decision, label, comment=""):
         backup = copy.deepcopy(

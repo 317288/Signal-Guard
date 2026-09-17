@@ -72,7 +72,7 @@ def create_app(token: str, runtime_dir=None):
         authorize(request)
         import os
 
-        return {"service": "SignalGuard-v2", "pid": os.getpid()}
+        return {"service": "SignalGuard-v2", "capabilities": ["window-monitor-v1"], "pid": os.getpid()}
 
     @app.post("/rpc")
     def rpc(body: RpcRequest, request: Request):
@@ -142,49 +142,10 @@ def create_app(token: str, runtime_dir=None):
                         result["collection"] = SteamCollector(journal).collect(
                             args["app_id"], args["product"]
                         )
-                    # Deterministic run ID provides crash-safe delivery without
-                    # marking inbox records consumed before the run commits.
-                    limit = int(args.get("limit", 20))
-                    if not 1 <= limit <= 100:
-                        raise ValueError("analysis limit must be 1..100")
-                    rows = journal.db.execute(
-                        "SELECT * FROM ingestion_inbox WHERE source_key=? AND status='pending' ORDER BY rowid LIMIT ?",
-                        (f"steam:{args['app_id']}", limit),
-                    ).fetchall()
-                    if rows:
-                        old_runs = {r["run_id"] for r in rows if r["run_id"]}
-                        if old_runs:
-                            batch = sorted(old_runs)[0]
-                            rows = journal.db.execute(
-                                "SELECT * FROM ingestion_inbox WHERE run_id=? ORDER BY revision_id",
-                                (batch,),
-                            ).fetchall()
-                        else:
-                            rows = [r for r in rows if not r["run_id"]]
-                            batch = (
-                                "steam-" + digest([r["revision_id"] for r in rows])[:20]
-                            )
-                            with journal.lock, journal.db:
-                                journal.db.executemany(
-                                    "UPDATE ingestion_inbox SET run_id=? WHERE revision_id=?",
-                                    [(batch, r["revision_id"]) for r in rows],
-                                )
-                        report = service.submit(
-                            [
-                                RawItem.model_validate_json(r["payload_json"])
-                                for r in rows
-                            ],
-                            ProductConfig(own_product=args["product"]),
-                            batch_id=batch,
-                        )
-                        with journal.lock, journal.db:
-                            journal.db.execute(
-                                "UPDATE ingestion_inbox SET status='analyzed' WHERE run_id=?",
-                                (batch,),
-                            )
-                        result["report"] = report.model_dump(mode="json")
-                    else:
-                        result["report"] = None
+                    # The compatibility limit now means progress group size,
+                    # never a cap on the round's frozen pending cohort.
+                    report = service.monitor(args['app_id'], args['product'], int(args.get('limit', 20)))
+                    result['report'] = report.model_dump(mode='json')
                 else:
                     result = getattr(service, body.method)(**args)
                 return {"ok": True, "result": jsonable_encoder(result)}
