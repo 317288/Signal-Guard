@@ -69,7 +69,7 @@ def _settings(
     allow_real_alerts: bool,
     policy_mode: str,
 ) -> Settings:
-    folder = PROJECT_ROOT / "data/runtime" / ("steam-wallpaper" if live_mode else "regression-ui")
+    folder = PROJECT_ROOT / "data/runtime" / ("steam-wallpaper-schinese-clean" if live_mode else "regression-ui")
     return Settings.from_env(
         db_path=folder / "signalguard.db",
         chroma_path=folder / "chroma",
@@ -97,7 +97,7 @@ def _monitor_executor():
 def _monitor_progress():
     from signalguard.monitoring import read_status
     try:
-        status = read_status(PROJECT_ROOT / 'data/runtime/steam-wallpaper/signalguard.db')
+        status = read_status(PROJECT_ROOT / 'data/runtime/steam-wallpaper-schinese-clean/signalguard.db')
         cols = st.columns(3)
         cols[0].metric('累计采集版本数', status.get('stored_revisions', 0))
         cols[1].metric('已处理版本数', status.get('analyzed', 0))
@@ -138,7 +138,7 @@ ui_monitor_busy = bool(st.session_state.get('monitor_future') and not st.session
 if live_mode:
     from signalguard.monitoring import read_status
     try:
-        ui_monitor_busy = ui_monitor_busy or read_status(PROJECT_ROOT/'data/runtime/steam-wallpaper/signalguard.db').get('state') == 'running'
+        ui_monitor_busy = ui_monitor_busy or read_status(PROJECT_ROOT/'data/runtime/steam-wallpaper-schinese-clean/signalguard.db').get('state') == 'running'
     except Exception:
         pass
 if st.session_state.get("workspace_label") != workspace_label:
@@ -146,7 +146,7 @@ if st.session_state.get("workspace_label") != workspace_label:
         st.session_state[name] = None
     st.session_state["items"] = []
     st.session_state["workspace_label"] = workspace_label
-st.caption("真实监控与固定回归使用不同 SQLite / Chroma 目录；切换不会删除历史数据。")
+st.caption("真实监控采 Steam 简体中文 + 英语评论，合并后统一分析；原全语言历史库保持隔离。")
 
 st.title("SignalGuard · 产品舆情与竞品告警")
 st.caption("本地模型优先 · Queue异步解耦 · Chroma记忆 · HTTP工单Mock")
@@ -213,7 +213,7 @@ with tab_import:
     if live_mode and st.button("读取最近一次真实监控结果（含定时任务）"):
         import sqlite3
         from signalguard.models import RunReport
-        database = PROJECT_ROOT / "data/runtime/steam-wallpaper/signalguard.db"
+        database = PROJECT_ROOT / "data/runtime/steam-wallpaper-schinese-clean/signalguard.db"
         if not database.exists():
             st.info("尚未采集或分析真实评论。")
         else:
@@ -392,18 +392,12 @@ with tab_incidents:
         if live_mode:
             with st.expander('人工审核：查看本轮全部输入原文（包括未形成事件的评论）'):
                 import sqlite3
-                audit_db = PROJECT_ROOT / 'data/runtime/steam-wallpaper/signalguard.db'
+                audit_db = PROJECT_ROOT / 'data/runtime/steam-wallpaper-schinese-clean/signalguard.db'
                 with sqlite3.connect(audit_db.as_uri()+'?mode=ro', uri=True) as audit_connection:
                     audit_row = audit_connection.execute('SELECT input_json FROM run_snapshots WHERE run_id=?', (report.batch_id,)).fetchone()
                 audit_items = json.loads(audit_row[0]) if audit_row else []
-                if audit_items:
-                    selected = st.selectbox('选择评论（按本轮快照，不混入其他批次）', range(len(audit_items)),
-                                            format_func=lambda i: f"{i+1}. Steam ID {audit_items[i].get('source_record_id','')}", key=report.batch_id)
-                    raw = audit_items[selected]
-                    st.write({'证据ID': raw['id'], '发布时间': raw['created_at'], '更新时间': raw.get('updated_at'), '来源': raw.get('url')})
-                    st.code(raw['text'], language=None)
-                    linked = [c.summary for c in report.candidates if raw['id'] in c.evidence_ids]
-                    st.write(linked or '未形成最终候选；可能为窗口外、噪声、空提取或门槛过滤，不等于人工确认无问题。')
+                from signalguard.review_ui import render_review_browser
+                render_review_browser(audit_items, report.candidates, report.batch_id)
         st.subheader("可审计执行轨迹")
         trace_summary = summarize_agent_traces(report.traces)
         trace_summary['trace_records'] = trace_summary.pop('total_calls', 0)

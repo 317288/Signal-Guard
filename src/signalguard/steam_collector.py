@@ -21,9 +21,10 @@ class SteamCollector:
     def __init__(self, journal: Journal, fetch=None):
         self.journal = journal
         self.fetch = fetch or self._fetch
+        self.custom_fetch = fetch is not None
 
     @staticmethod
-    def _fetch(app_id, cursor):
+    def _fetch(app_id, cursor, language="schinese"):
         for attempt in range(3):
             try:
                 # External HTTP honors an explicitly configured HTTPS_PROXY;
@@ -34,7 +35,7 @@ class SteamCollector:
                         params={
                             "json": 1,
                             "filter": "updated",
-                            "language": "all",
+                            "language": language,
                             "num_per_page": 100,
                             "purchase_type": "all",
                             "cursor": cursor,
@@ -52,9 +53,41 @@ class SteamCollector:
                 time.sleep(2**attempt)
 
     def collect(self, app_id: int, product: str, max_pages=20):
+        # Preserve the single-feed injectable interface for offline fixtures.
+        if self.custom_fetch:
+            return self._collect_language(app_id, product, max_pages)
+        key = f"steam:{app_id}"
+        owner = RuntimeLock(self.journal.path.with_suffix(f".steam-{app_id}-bilingual.lock")).acquire()
+        try:
+            with self.journal.lock, self.journal.db:
+                self.journal.db.execute('INSERT OR IGNORE INTO collection_state(source_key) VALUES(?)', (key,))
+                self.journal.db.execute('UPDATE collection_state SET coverage_since=NULL,last_complete_at=NULL WHERE source_key=?', (key,))
+            parts = [self._collect_language(app_id, product, max_pages, language)
+                     for language in ('schinese', 'english')]
+            states = [self.journal.db.execute('SELECT * FROM collection_state WHERE source_key=?',
+                      (f'{key}:{language}',)).fetchone() for language in ('schinese', 'english')]
+            complete = all(p['window_complete'] for p in parts)
+            with self.journal.lock, self.journal.db:
+                self.journal.db.execute('UPDATE collection_state SET coverage_since=?,last_complete_at=?,cursor=? WHERE source_key=?',
+                    (max(s['coverage_since'] for s in states) if complete else None,
+                     min(s['last_complete_at'] for s in states) if complete else None,
+                     None if complete else 'incomplete-languages', key))
+            result = {k: sum(p[k] for p in parts) for k in
+                      ('pages', 'received', 'inserted', 'unchanged', 'outside_window', 'invalid')}
+            result.update(languages=['schinese', 'english'], per_language=parts,
+                          window_complete=complete, backlog=any(p['backlog'] for p in parts),
+                          app_id=app_id, product=product, status='completed' if complete else 'backlog')
+            return result
+        finally:
+            owner.close()
+
+    def _collect_language(self, app_id, product, max_pages=20, language=None):
         if app_id <= 0 or not product.strip() or not 1 <= max_pages <= 100:
             raise ValueError("positive app_id, product and max_pages 1..100 required")
         key = f"steam:{app_id}"
+        inbox_key = key
+        if language:
+            key = f'{key}:{language}'
         stats = {
             "pages": 0,
             "received": 0,
@@ -67,6 +100,7 @@ class SteamCollector:
             "window_complete": False,
             "app_id": app_id,
             "product": product,
+            "language": language or "schinese",
         }
         # Collection lock is separate from the analysis owner. UI and scheduler
         # cannot advance the same cursor concurrently, even in different processes.
@@ -103,7 +137,7 @@ class SteamCollector:
             stats["bootstrap"] = bootstrap
             scan_invalid = int(row['scan_invalid'] or 0) if row['scan_floor'] is not None else 0
             for _ in range(max_pages):
-                page = self.fetch(app_id, cursor)
+                page = self._fetch(app_id, cursor, language) if language else self.fetch(app_id, cursor)
                 reviews = page.get("reviews", [])
                 stats["received"] += len(reviews)
                 timestamps = []
@@ -160,7 +194,7 @@ class SteamCollector:
                     for item in items:
                         count = db.execute(
                             "INSERT OR IGNORE INTO ingestion_inbox(revision_id,source_key,payload_json) VALUES(?,?,?)",
-                            (item.id, key, item.model_dump_json()),
+                            (item.id, inbox_key, item.model_dump_json()),
                         ).rowcount
                         stats["inserted"] += count
                         stats["unchanged"] += 1 - count

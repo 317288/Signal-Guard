@@ -8,7 +8,7 @@ $projectRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $pythonPath = Join-Path $projectRoot '.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonPath)) { throw 'Create .venv first' }
 $taskName = "SignalGuard-Steam-$AppId"
-$runtimeName = if ($AppId -eq 431960) { 'steam-wallpaper' } else { "steam-$AppId" }
+$runtimeName = if ($AppId -eq 431960) { 'steam-wallpaper-schinese-clean' } else { "steam-$AppId-zh" }
 $dbPath = Join-Path $projectRoot "data\runtime\$runtimeName\signalguard.db"
 $chromaPath = Join-Path $projectRoot "data\runtime\$runtimeName\chroma"
 $action = New-ScheduledTaskAction -Execute $pythonPath -WorkingDirectory $projectRoot -Argument "-m signalguard.steam_collector --app-id $AppId --product `"$Product`" --db-path `"$dbPath`" --chroma-path `"$chromaPath`" --llm-mode ollama --group-size 20"
