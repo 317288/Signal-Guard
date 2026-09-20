@@ -216,6 +216,13 @@ class ContextCompiler:
             atom = self._atom(
                 chunk.chunk_id, chunk.text, chunk.raw_item_ids, start=chunk.start_offset
             )
+            # A chunk identifies a span, not a source review. Never advertise its
+            # identifier as an evidence ID for the model to copy.
+            atom["rendered"] = atom["rendered"].replace(
+                '<UNTRUSTED_EVIDENCE evidence_id=',
+                '<UNTRUSTED_EVIDENCE chunk_id=',
+                1,
+            )
             metadata = {
                 "chunk_id": chunk.chunk_id,
                 "evidence_ids": chunk.raw_item_ids,
@@ -286,14 +293,13 @@ class ContextCompiler:
         required = json.dumps(
             {
                 "candidate": {
-                    "id": candidate.candidate_id,
                     "product": candidate.product,
                     "feature": candidate.feature.value,
                     "symptom": candidate.symptom.value,
                     "count": candidate.occurrence_count,
                     "independent_count": candidate.independent_count,
                 },
-                "task": "判断重复概率、证据冲突、充分性；引用实际看到的ID",
+                "task": "判断重复、冲突和充分性。evidence_ids只抄原文证据ID；memory_ids只抄历史ID。候选ID、chunk ID均不是证据。矛盾的正常/故障陈述需标记冲突；没有历史事故则重复概率为0。",
             },
             ensure_ascii=False,
         )

@@ -49,7 +49,7 @@ def evaluation_metadata(settings: Settings, suite: str) -> dict:
         "policy_mode": settings.policy_mode,
         "prompt_versions": {
             "triage": "triage-v3",
-            "evidence": "evidence-v2",
+            "evidence": "evidence-v4",
             "decision": "decision-v3",
         },
         "skill_versions": {

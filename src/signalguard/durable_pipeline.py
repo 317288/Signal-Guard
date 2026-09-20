@@ -202,6 +202,8 @@ class SignalGuardPipeline(BasePipeline):
             "embedding_model": self.settings.embedding_model,
             "policy_mode": self.settings.policy_mode,
             "engine_version": ENGINE_VERSION,
+            "reference_contract": "visible-evidence-v2-required-citation",
+            "candidate_gate_version": "specific-observation-v2",
             "skills": digest(
                 [
                     a.skill.prompt_fragment()

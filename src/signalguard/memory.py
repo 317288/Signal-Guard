@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 import sqlite3
@@ -514,6 +515,29 @@ class MemoryStore:
                 (decision_id,),
             ).fetchone()
         return AlertDecision.model_validate_json(row["payload_json"]) if row else None
+
+    def episode_fingerprint(self, base: str, first_seen: datetime) -> str:
+        """Reuse an episode until explicitly resolved; never erase past history.
+
+        The successor derives from the resolution feedback, so reruns of the
+        same new episode still deduplicate. Old/window-overlapping evidence
+        cannot reopen a resolved episode.
+        """
+        current = base
+        with self._lock:
+            for _ in range(100):
+                row = self.connection.execute(
+                    "SELECT decision_id FROM incidents WHERE fingerprint=?", (current,)
+                ).fetchone()
+                if row is None:
+                    return current
+                feedback = self.get_current_feedback(row["decision_id"])
+                if not feedback or feedback.label != FeedbackLabel.RESOLVED or first_seen <= feedback.created_at:
+                    return current
+                current = hashlib.sha256(
+                    f"{current}|after-resolution|{feedback.feedback_id}".encode()
+                ).hexdigest()[:24]
+        raise ValueError("incident episode chain exceeds safe limit; manual review required")
 
     def decision_exists(self, fingerprint: str) -> bool:
         with self._lock:

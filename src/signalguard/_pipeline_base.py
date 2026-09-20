@@ -348,6 +348,13 @@ class SignalGuardPipeline:
         self, pack: EvidencePack, decision: AlertDecision, batch_id: str
     ) -> tuple[EvidencePack, AlertDecision, dict]:
         decision = apply_hard_rules(decision, pack)
+        episode = self.store.episode_fingerprint(decision.fingerprint, pack.candidate.first_seen)
+        if episode != decision.fingerprint:
+            decision = decision.model_copy(update={
+                "fingerprint": episode,
+                "requires_human_review": True,
+                "reason": decision.reason + "；旧事件已解决，新证据形成复发轮次，需人工复核",
+            })
         if self.store.decision_exists(decision.fingerprint):
             decision = decision.model_copy(
                 update={

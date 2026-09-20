@@ -99,6 +99,14 @@ def platform_attribution(product: str, texts: list[str]) -> str:
     """Explicit Steam commerce/download issues are not product payment failures."""
     profile = profile_for(product)
     flags = [matches(text, profile.platform_markers) for text in texts]
+    if profile.name != "generic":
+        # Keep this narrow: merely mentioning Steam before an app crash is NOT
+        # platform attribution. Require an explicit commerce/download failure.
+        flags = [flag or bool(re.search(
+            r"steam\s*(?:付款|支付|购买|退款|下载).{0,24}(?:失败|不了|扣|没速度)|"
+            r"steam\s+(?:payment|purchase|download).{0,24}(?:fail|declin|cannot)",
+            text, re.IGNORECASE,
+        )) for flag, text in zip(flags, texts)]
     if flags and all(flags):
         return "platform_or_mixed"  # Never claim root cause from one keyword.
     if any(flags):

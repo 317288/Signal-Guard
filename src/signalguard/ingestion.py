@@ -14,8 +14,9 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from html import escape
 from pathlib import Path
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse, urljoin
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+from urllib.error import HTTPError
 
 from pydantic import ValidationError
 
@@ -365,6 +366,31 @@ def validate_public_url(url: str) -> None:
         raise ValueError(f"cannot resolve URL host: {exc}") from exc
 
 
+class _NoAutomaticRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urlopen(request, timeout=10):
+    """Validate every hop BEFORE making a redirect request (bounded GET only)."""
+    opener = build_opener(_NoAutomaticRedirect())
+    for _ in range(6):
+        validate_public_url(request.full_url)
+        try:
+            return opener.open(request, timeout=timeout)
+        except HTTPError as exc:
+            if exc.code not in {301, 302, 303, 307, 308}:
+                raise
+            location = exc.headers.get("Location")
+            exc.close()
+            if not location:
+                raise ValueError("redirect without Location")
+            target = urljoin(request.full_url, location)
+            validate_public_url(target)
+            request = Request(target, headers={"User-Agent": "SignalGuard/0.1"})
+    raise ValueError("too many announcement redirects")
+
+
 def fetch_public_announcement(
     url: str, *, product: str, item_id: str | None = None, timeout: int = 10
 ) -> RawItem:
@@ -374,6 +400,7 @@ def fetch_public_announcement(
         headers={"User-Agent": "SignalGuard/0.1 (+public-announcement-monitor)"},
     )
     with urlopen(request, timeout=timeout) as response:
+        validate_public_url(response.geturl())
         raw = response.read(2_000_000)
         content_type = response.headers.get_content_charset() or "utf-8"
     html = raw.decode(content_type, errors="replace")

@@ -148,7 +148,19 @@ class FeishuNotifier:
                     response_text = response.read().decode("utf-8", errors="replace")
                 if response.status // 100 != 2:
                     raise RuntimeError(f"HTTP {response.status}: {response_text}")
-                response_payload = json.loads(response_text)
+                try:
+                    response_payload = json.loads(response_text)
+                    if not isinstance(response_payload, dict) or not any(
+                        key in response_payload for key in ("code", "StatusCode")
+                    ):
+                        raise ValueError("missing acknowledgement status")
+                except (ValueError, TypeError):
+                    # HTTP success with an unreadable ACK may have delivered the
+                    # card. Do not blindly resend or strand a processing claim.
+                    error = "unverifiable Feishu acknowledgement; delivery unknown"
+                    self.store.update_outbox(event.event_id, status="unknown_delivery", attempts=attempt, last_error=error)
+                    self.store.upsert_alert(decision, payload, status="unknown_delivery", attempts=attempt, last_error=error)
+                    return "unknown_delivery"
                 if (
                     response_payload.get("code", response_payload.get("StatusCode", 0))
                     != 0
