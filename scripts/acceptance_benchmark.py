@@ -94,7 +94,8 @@ def core(mode, limit):
     previous=[json.loads(x) for x in destination.read_text(encoding="utf-8").splitlines()] if destination.exists() else []
     completed={x['id'] for x in previous}
     settings=Settings(db_path=OUT/f"core-{mode}.db",chroma_path=OUT/f"core-{mode}-chroma",
-        llm_mode=mode,embedding_model="hashing",allow_real_alerts=False,feishu_webhook="")
+        llm_mode=mode,triage_mode=os.getenv("SIGNALGUARD_TRIAGE_MODE", "facts"),
+        embedding_model="hashing",allow_real_alerts=False,feishu_webhook="")
     runtime=LLMRuntime(settings)
     agent=TriageAgent(runtime)
     agent.SYSTEM_PROMPT=agent.SYSTEM_PROMPT+profile_for("Wallpaper Engine").prompt()
@@ -110,7 +111,7 @@ def core(mode, limit):
             row=dict(**case, source_hash=source_hash,review_sha256=data['review_sha256'],mode=mode,
                 model=settings.model, context_window=4096, error=None)
             item=RawItem(id=case['id'],product="Wallpaper Engine",source="app_store",text=case['text'],
-                created_at=datetime.now(timezone.utc),author_id=case['id'],source_record_id=case['id'])
+                created_at=datetime(2026, 9, 18, 12, tzinfo=timezone.utc),author_id=case['id'],source_record_id=case['id'])
             try:
                 row['input_gate']=noise_reason(item.product,item.text)
                 candidates=[] if row['input_gate'] else agent.run(make_semantic_chunks([item]),invocation_id=case['id'])
@@ -119,6 +120,9 @@ def core(mode, limit):
                 row['candidates']=[x.model_dump(mode='json') for x in gated.candidates]
                 row['reduce_gate_reasons']=gated.gate_reasons
                 row['predicted_candidate']=bool(gated.candidates)
+                row['confirmed_anomaly']=any(i.observation=='abnormal' for c in gated.candidates for i in c.insights)
+                row['pending_review_only']=bool(gated.candidates) and not row['confirmed_anomaly']
+                row['triage_mode']=settings.triage_mode
                 row['binary_match']=None if case['expected_candidate'] is None else bool(gated.candidates)==case['expected_candidate']
                 row['evidence_valid']=all(set(x.evidence_ids)=={item.id} for x in candidates)
             except Exception as exc:

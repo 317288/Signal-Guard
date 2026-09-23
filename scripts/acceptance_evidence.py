@@ -17,7 +17,7 @@ def main():
         directory=OUT/('evidence-conflict' if conflict else 'evidence-single')
         settings=Settings(db_path=directory/'test.db',chroma_path=directory/'chroma',llm_mode='ollama',embedding_model='hashing')
         store=MemoryStore(settings.db_path,settings.chroma_path,'hashing');runtime=LLMRuntime(settings)
-        agent=EvidenceAgent(runtime,store);agent.SYSTEM_PROMPT+=profile_for('Wallpaper Engine').prompt()
+        agent=EvidenceAgent(runtime,store);agent.SYSTEM_PROMPT+=profile_for('Wallpaper Engine').prompt('EvidenceAgent')
         now=datetime.now(timezone.utc)
         texts=['同一设备版本v1今天壁纸加载失败。']+(['同一设备版本v1今天壁纸加载正常，没有任何故障。'] if conflict else [])
         items=[RawItem(id=f'r{i}',product='Wallpaper Engine',source='app_store',created_at=now,text=t,version='v1') for i,t in enumerate(texts)]

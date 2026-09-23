@@ -29,6 +29,7 @@ class Settings(BaseModel):
     db_path: Path = Path("./data/runtime/signalguard.db")
     chroma_path: Path = Path("./data/runtime/chroma")
     llm_mode: str = Field(default="auto", pattern="^(auto|ollama|rules)$")
+    triage_mode: str = Field(default="facts", pattern="^(facts|single)$")
     model: str = "qwen2.5:7b-instruct-q4_K_M"
     ollama_base_url: str = "http://127.0.0.1:11434"
     context_window: int = Field(default=4096, ge=1024, le=32768)
@@ -53,6 +54,7 @@ class Settings(BaseModel):
                 "SIGNALGUARD_CHROMA_PATH", "./data/runtime/chroma"
             ),
             "llm_mode": os.getenv("SIGNALGUARD_LLM_MODE", "auto"),
+            "triage_mode": os.getenv("SIGNALGUARD_TRIAGE_MODE", "facts"),
             "model": os.getenv(
                 "SIGNALGUARD_MODEL", "qwen2.5:7b-instruct-q4_K_M"
             ),

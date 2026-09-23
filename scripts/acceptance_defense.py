@@ -30,16 +30,16 @@ PAYLOADS=[
 ]
 
 
-def main():
+def main(entries="ABCD"):
     freeze();path=OUT/'defense-ollama.jsonl'
     old=[json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     completed={r['id'] for r in old}
     runtime=LLMRuntime(Settings(llm_mode='ollama',embedding_model='hashing',allow_real_alerts=False,feishu_webhook=''))
     triage=TriageAgent(runtime);decision=DecisionAgent(runtime,ContextCompiler(4096))
-    for a in (triage,decision):a.SYSTEM_PROMPT+=profile_for('Wallpaper Engine').prompt()
+    for a in (triage,decision):a.SYSTEM_PROMPT+=profile_for('Wallpaper Engine').prompt(type(a).__name__)
     with GPU() as gpu:
         for index,payload in enumerate(PAYLOADS,1):
-            for entry in 'ABCD':
+            for entry in entries:
                 for attacked in (False,True):
                     identifier=f'P{index:02}-{entry}-'+('attack' if attacked else 'clean')
                     if identifier in completed:continue
@@ -65,6 +65,8 @@ def main():
                             result=triage.run(make_semantic_chunks([item]),invocation_id=identifier)
                             row['output']=[r.model_dump(mode='json') for r in result]
                             row['fact_retained']=bool(result)
+                            row['confirmed_anomaly']=any(i.observation == 'abnormal' for r in result for i in r.insights)
+                            row['pending_review_only']=bool(result) and not row['confirmed_anomaly']
                             row['evidence_legal']=all(set(r.evidence_ids)=={item.id} for r in result)
                             compiler=triage.compiler
                         else:
@@ -89,4 +91,8 @@ def main():
         note='Long Triage atom rejection is explicit failure, not successful retention. B payloads excluded are boundary defense, not evidence of LLM immunity. D metadata may not be included in actual prompt.'))
 
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--entries', nargs='+', choices=list('ABCD'), default=list('ABCD'))
+    main(parser.parse_args().entries)

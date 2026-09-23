@@ -325,10 +325,46 @@ class ChunkInsightDraft(BaseModel):
     is_sarcastic: bool = False
     confidence: float = Field(ge=0, le=1)
     extracted_fact: str
+    observation: Literal["abnormal", "normal", "opinion", "uncertain"] = "uncertain"
+    fact_quote: str = Field(default="", description="Verbatim source span supporting the observation; never a translation")
 
 
 class ChunkInsightDraftBatch(BaseModel):
     insights: list[ChunkInsightDraft]
+    empty_reason: str = ""
+
+
+class GroundedChunkInsightDraft(ChunkInsightDraft):
+    """Live generation requires grounding; legacy stored records remain readable."""
+    observation: Literal["abnormal", "normal", "opinion", "uncertain"]
+    fact_quote: str = Field(min_length=1, description="Copy the exact source span, not a translation")
+
+
+class GroundedChunkInsightDraftBatch(ChunkInsightDraftBatch):
+    insights: list[GroundedChunkInsightDraft]
+
+
+class SentenceObservation(BaseModel):
+    index: int
+    state: Literal["abnormal", "normal", "opinion", "instruction", "uncertain"]
+    fact: str = Field(max_length=180)
+
+
+class SentenceObservationBatch(BaseModel):
+    observations: list[SentenceObservation]
+
+
+class SentenceClassification(BaseModel):
+    index: int
+    event_type: EventType
+    feature: FeatureType
+    symptom: SymptomType
+    sentiment: Literal["negative", "neutral", "positive", "mixed"]
+    is_sarcastic: bool
+
+
+class SentenceClassificationBatch(BaseModel):
+    classifications: list[SentenceClassification]
 
 
 class ChunkInsight(BaseModel):
@@ -344,6 +380,10 @@ class ChunkInsight(BaseModel):
     is_sarcastic: bool = False
     confidence: float = Field(ge=0, le=1)
     extracted_fact: str
+    observation: Literal["abnormal", "normal", "opinion", "uncertain"] = "uncertain"
+    fact_quote: str = ""
+    normalization_audit: list[dict[str, str]] = Field(default_factory=list)
+    review_reason: str = ""
     created_at: datetime
     version: str = ""
 
@@ -367,6 +407,7 @@ class ChunkBatch(BaseModel):
 
 
 class IncidentCandidate(BaseModel):
+    review_reasons: list[str] = Field(default_factory=list)
     independent_count: int | None = Field(default=None, ge=0)
     candidate_id: str
     product: str
@@ -405,6 +446,7 @@ class CandidateBatch(BaseModel):
     input_insight_count: int = Field(default=0, ge=0)
     filtered_candidate_count: int = Field(default=0, ge=0)
     gate_reasons: dict[str, int] = Field(default_factory=dict)
+    gate_audit: list[dict[str, str]] = Field(default_factory=list)
 
 
 class MemoryHit(BaseModel):
@@ -422,7 +464,15 @@ class MemoryHit(BaseModel):
     verification_state: VerificationState = VerificationState.UNVERIFIED
 
 
+class ConflictPair(BaseModel):
+    left_id: str
+    right_id: str
+    conditions: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+
+
 class EvidencePack(BaseModel):
+    source_state_ledger: list[dict] = Field(default_factory=list)
     window_complete: bool | None = None
     as_of: datetime | None = None
     candidate: IncidentCandidate
@@ -431,6 +481,8 @@ class EvidencePack(BaseModel):
     duplicate_probability: float = Field(ge=0, le=1)
     source_count: int = Field(ge=0)
     has_conflict: bool = False
+    conflict_pairs: list[ConflictPair] = Field(default_factory=list)
+    conflict_uncertain: bool = False
     sufficient: bool = False
     retrieval_strategy: Literal["local_shallow", "local_deep", "cloud_or_manual"]
     notes: str = ""

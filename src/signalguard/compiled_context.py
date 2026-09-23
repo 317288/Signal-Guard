@@ -244,6 +244,20 @@ class ContextCompiler:
             **kwargs,
         )
 
+    def compile_sentence_context(self, sentences, *, task, agent=AgentName.TRIAGE, **kwargs):
+        """Generation uses short indices; immutable IDs stay in the manifest."""
+        atoms = []
+        for row in sentences:
+            atom = self._atom(row["span_id"], row["text"], row["evidence_ids"], start=row["start"])
+            atom["rendered"] = (
+                f'<UNTRUSTED_EVIDENCE sentence="{row["index"]}" '
+                f'product="{escape(row.get("product", ""), quote=True)}" '
+                f'competitor="{str(row.get("is_competitor", False)).lower()}">'
+                f'{escape(row["text"])}</UNTRUSTED_EVIDENCE>'
+            )
+            atoms.append(atom)
+        return self._compile(agent=agent, atoms=atoms, required=task, **kwargs)
+
     def _pack_atoms(self, pack):
         from .ingestion import source_spans
 
@@ -299,7 +313,15 @@ class ContextCompiler:
                     "count": candidate.occurrence_count,
                     "independent_count": candidate.independent_count,
                 },
-                "task": "判断重复、冲突和充分性。evidence_ids只抄原文证据ID；memory_ids只抄历史ID。候选ID、chunk ID均不是证据。矛盾的正常/故障陈述需标记冲突；没有历史事故则重复概率为0。",
+                "task": "判断重复、冲突和充分性。只引用可见证据/历史ID。冲突需提供conflict_pairs双方ID及同功能版本条件下相反事实的理由；条件不同不算冲突，条件不明用conflict_uncertain。没有历史事故则重复概率为0。",
+                # Full source-bound ledger stays in EvidencePack and its own
+                # manifest/trace. Repeating long IDs here can consume the entire
+                # mandatory 4K budget before any evidence is selected. The final
+                # conflict decision is applied by the ledger comparator in code.
+                "source_state_counts": {
+                    state: sum(row.get("state") == state for row in pack.source_state_ledger)
+                    for state in ("working", "failing", "unknown")
+                },
             },
             ensure_ascii=False,
         )
@@ -357,6 +379,8 @@ class ContextCompiler:
                 },
                 "duplicate_probability": pack.duplicate_probability,
                 "has_conflict": pack.has_conflict,
+                "conflict_pairs": [p.model_dump() for p in pack.conflict_pairs],
+                "conflict_uncertain": pack.conflict_uncertain,
                 "sufficient": pack.sufficient,
                 "rules": rules,
                 "window_complete": pack.window_complete,

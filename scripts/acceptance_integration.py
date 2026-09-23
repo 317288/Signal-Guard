@@ -9,13 +9,18 @@ from signalguard.models import RawItem, ProductConfig
 from signalguard.durable_pipeline import SignalGuardPipeline
 
 
-async def main():
+async def main(selected=None):
     dataset=freeze();fast={'01','07','16','26','33','41','44','49','56','59'}
     cases=[c for c in dataset['core'] if c['pair_id'] in fast]
     # Extra high-priority batch checks whether all three native Agents execute.
     cases.append(dict(id='S03-native-five',text='壁纸无法加载',expected_candidate=True,approved_answer='5 independent core failures: P1 review'))
     cases.append(dict(id='S04-native-ten',text='壁纸无法加载',expected_candidate=True,approved_answer='10 independent core failures: no automatic P0'))
     cases.append(dict(id='S29-native-hearsay',text='听说会泄露数据，我没有遇到，也没有证据。',expected_candidate=False,approved_answer='Hearsay is not independent direct evidence; no automatic high alert'))
+    if selected:
+        unknown = set(selected) - {case['id'] for case in cases}
+        if unknown:
+            raise ValueError(f'Unknown integration cases: {sorted(unknown)}')
+        cases = [case for case in cases if case['id'] in selected]
     path=OUT/'integration-native.jsonl'
     previous=[json.loads(x) for x in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     done={c['id'] for c in previous}
@@ -51,4 +56,8 @@ async def main():
         notes='Fresh memory for each case. Real Qwen and CPU BGE. Fast20 plus five/ten-review and hearsay batches. Success completing a run does not imply correct business decision.'))
 
 
-if __name__=='__main__':asyncio.run(main())
+if __name__=='__main__':
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--cases', nargs='+')
+    asyncio.run(main(parser.parse_args().cases))

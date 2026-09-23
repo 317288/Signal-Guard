@@ -28,12 +28,24 @@ class ProductProfile(BaseModel):
     instructions: str = ""
     model_instructions: str = ""
 
-    def prompt(self):
+    def prompt(self, stage: str = "TriageAgent"):
         # Deterministic aliases stay in Python, not repeated in every 4K prompt.
+        instructions = self.model_instructions or self.instructions
+        if stage == "TriageAgent":
+            instructions = (
+                "提取具体异常事实，不判告警资格。非核心功能、问句、反讽和归属不明也可有异常。"
+                "平台问题与产品问题分开；不确定归属保留原文，不强行归因。"
+                "纯评价、段子、正常状态和已解决问题不是当前异常。"
+            )
+        elif stage == "EvidenceAgent":
+            instructions = (
+                "核对事实和适用条件，不决定告警等级。平台与产品、不同设备和版本不能混为一谈。"
+                "转载不算独立亲历证据；条件不明的相反陈述标记待核实。"
+            )
         return "\nLOCAL_PRODUCT_POLICY=" + json.dumps({
             "profile": self.name, "version": self.version,
             "core": [x.value for x in self.core_features],
-            "instructions": self.model_instructions or self.instructions,
+            "instructions": instructions,
         }, ensure_ascii=False, separators=(",", ":"))
 
 

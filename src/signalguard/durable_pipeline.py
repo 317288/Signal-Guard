@@ -112,9 +112,21 @@ class SignalGuardPipeline(BasePipeline):
 
         def fits(items):
             try:
+                if self.settings.triage_mode == "facts" and self.settings.llm_mode != "rules":
+                    from .fact_triage import sentence_rows, groups, OBSERVE
+                    rows = sentence_rows(items)
+                    if len(rows) > 24:
+                        return False
+                    for group in groups(rows):
+                        self.triage_agent.compiler.compile_sentence_context(group,
+                            task=f"返回observations；编号集合为{[r['index'] for r in group]}，每个恰好一次。",
+                            system_prompt=OBSERVE, skill_text="先判事实状态；程序绑定来源；分类不得删除事实。")
+                        if any(s.excluded_ids for s in self.triage_agent.compiler.last_manifest.sections if s.name == "evidence"):
+                            return False
+                    return True
                 self.triage_agent.compiler.compile_triage_context(
                     items,
-                    ChunkInsightDraftBatch.model_json_schema(),
+                    GroundedChunkInsightDraftBatch.model_json_schema(),
                     system_prompt=self.triage_agent.SYSTEM_PROMPT,
                     skill_text=self.triage_agent.skill.prompt_fragment(),
                 )
@@ -191,19 +203,22 @@ class SignalGuardPipeline(BasePipeline):
         clean, _ = deduplicate_items(items)
         clean = freeze_items(clean)
         profile = profile_for(product_config.own_product)
+        from .fact_triage import OBSERVE, RECHECK, CLASSIFY
         for agent in (self.triage_agent, self.evidence_agent, self.decision_agent):
-            agent.SYSTEM_PROMPT = self.base_prompts[id(agent)] + (profile.prompt() if profile.name != "generic" else "")
+            agent.SYSTEM_PROMPT = self.base_prompts[id(agent)] + (profile.prompt(type(agent).__name__) if profile.name != "generic" else "")
         config = {
             "product_profile": profile.model_dump(mode="json"),
             "product_config": product_config.model_dump(mode="json"),
             "model": self.settings.model,
             "context_window": self.settings.context_window,
             "llm_mode": self.settings.llm_mode,
+            "triage_mode": self.settings.triage_mode,
+            "fact_prompt_contract": digest([OBSERVE, RECHECK, CLASSIFY]),
             "embedding_model": self.settings.embedding_model,
             "policy_mode": self.settings.policy_mode,
             "engine_version": ENGINE_VERSION,
             "reference_contract": "visible-evidence-v2-required-citation",
-            "candidate_gate_version": "specific-observation-v2",
+            "candidate_gate_version": "sentence-facts-v1",
             "skills": digest(
                 [
                     a.skill.prompt_fragment()
@@ -222,6 +237,8 @@ class SignalGuardPipeline(BasePipeline):
             "schema_hash": digest(
                 [
                     ChunkInsightDraftBatch.model_json_schema(),
+                    SentenceObservationBatch.model_json_schema(),
+                    SentenceClassificationBatch.model_json_schema(),
                     EvidencePack.model_json_schema(),
                     AlertDecision.model_json_schema(),
                 ]
@@ -414,6 +431,7 @@ class SignalGuardPipeline(BasePipeline):
                             "accepted_candidates": len(gated.candidates),
                             "filtered_candidates": gated.filtered_candidate_count,
                             "gate_reasons": gated.gate_reasons,
+                            "gate_audit": gated.gate_audit,
                         },
                     )
                 )
