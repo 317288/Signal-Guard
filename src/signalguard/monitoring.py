@@ -19,7 +19,7 @@ def prepare_round(journal, app_id, product, group_size=20, *, now=None):
         raise ValueError('group size must be 1..100')
     source = f'steam:{int(app_id)}'
     existing = journal.db.execute(
-        "SELECT * FROM monitor_rounds WHERE source_key=? AND state!='completed' ORDER BY created_at LIMIT 1",
+        "SELECT * FROM monitor_rounds WHERE source_key=? AND state NOT IN ('completed','cancelled') ORDER BY created_at LIMIT 1",
         (source,),
     ).fetchone()
     if existing:

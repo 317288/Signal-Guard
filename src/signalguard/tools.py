@@ -5,12 +5,13 @@ from __future__ import annotations
 import time
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable
 from uuid import uuid4
 
 from pydantic import BaseModel, ValidationError, Field
-from .execution import check_cancelled, ExecutionExpired
-from .isolated_tools import IsolatedRunner, MemorySearchHandler
+from .execution import check_cancelled, ExecutionExpired, ExecutionScope, CURRENT_SCOPE
+from .isolated_tools import IsolatedRunner
 
 from .memory import MemoryStore
 from .models import AgentName, ToolCall, ToolResult, ToolSpec
@@ -42,6 +43,7 @@ class ToolRegistry:
         if spec.execution_mode == "cooperative" and spec.name not in {
             "load_raw_evidence",
             "check_existing_incident",
+            "search_memory",
         }:
             raise ValueError(
                 "potentially blocking custom tools require execution_mode='process'"
@@ -103,9 +105,22 @@ class ToolExecutor:
                     )
                     output = runner.call(arguments, tool.spec.timeout_seconds)
                 else:
-                    # Only bounded local SQLite reads belong here. Unknown/network
-                    # tools must opt into a killable process, not detached threads.
-                    output = tool.handler(arguments)
+                    # Local memory shares the owner's Chroma client. Its native
+                    # calls cannot be force-killed safely; reject late results and
+                    # let pipeline shutdown drain the owning thread before close.
+                    parent = CURRENT_SCOPE.get()
+                    scope = ExecutionScope(
+                        deadline=min(time.time() + tool.spec.timeout_seconds,
+                                     parent.deadline if parent else float('inf')),
+                    )
+                    if parent:
+                        scope.cancelled = parent.cancelled
+                    token = CURRENT_SCOPE.set(scope)
+                    try:
+                        output = tool.handler(arguments)
+                        check_cancelled()
+                    finally:
+                        CURRENT_SCOPE.reset(token)
                 check_cancelled()
                 return self._record(call, "success", started, attempts, output=output)
             except FutureTimeout:
@@ -198,15 +213,15 @@ def build_default_tooling(store: MemoryStore) -> tuple[ToolRegistry, ToolExecuto
             required_permission="memory:read",
             allowed_agents=[AgentName.EVIDENCE],
             timeout_seconds=60,
-            max_retries=1,
-            execution_mode="process",
+            max_retries=0,
+            execution_mode="cooperative",
         ),
         SearchMemoryInput,
-        MemorySearchHandler(
-            str(store.connection.execute("PRAGMA database_list").fetchone()[2]),
-            str(store.chroma.path),
-            store.embedder.model_name,
-        ),
+        lambda args: {"hits": [hit.model_dump(mode="json") for hit in store.retrieve(
+            args.query, product=args.product, top_k=args.top_k,
+            as_of=datetime.fromisoformat(args.as_of) if args.as_of else None,
+            trace_id=args.trace_id, batch_id=args.batch_id,
+        )]},
     )
     registry.register(
         ToolSpec(

@@ -4,8 +4,6 @@ from __future__ import annotations
 import multiprocessing
 import threading
 import time
-from dataclasses import dataclass
-from pathlib import Path
 from .execution import check_cancelled
 
 
@@ -74,36 +72,3 @@ class IsolatedRunner:
             except BaseException:
                 self.close()  # No abandoned Python thread is left running.
                 raise
-
-
-@dataclass
-class MemorySearchHandler:
-    db_path: str
-    chroma_path: str
-    embedding_model: str
-    store: object = None
-
-    def __call__(self, args):
-        from .memory import MemoryStore
-        from datetime import datetime
-
-        self.store = MemoryStore(
-            Path(self.db_path), Path(self.chroma_path), self.embedding_model
-        )
-        try:
-            hits = self.store.retrieve(
-                args.query,
-                product=args.product,
-                top_k=args.top_k,
-                as_of=datetime.fromisoformat(args.as_of) if args.as_of else None,
-                trace_id=args.trace_id,
-                batch_id=args.batch_id,
-            )
-            return {"hits": [x.model_dump(mode="json") for x in hits]}
-        finally:
-            self.store.close()
-            self.store = None
-
-    def close(self):
-        if self.store:
-            self.store.close()

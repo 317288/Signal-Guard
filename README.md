@@ -1,210 +1,241 @@
 # SignalGuard
 
-SignalGuard 是一个面向产品经理和运营团队的轻量、可审计舆情告警 Agent 应用。它监控一个自家产品（最多两个可选竞品），通过三个异步 Agent 完成事件发现、历史证据检索和 P0～P3 风险定级。系统使用持久化 FSM、受控 Tools、版本化 Skills、分层记忆、上下文清单、Outbox、人工复核和分模块评估，目标是在单张 8GB CUDA 显卡上展示生产前 Agent 工程的关键控制面。
+面向产品和运营人员的本地舆情监控应用：收集 Steam 中英文评论，提取异常，检索历史证据，生成 P0–P3 风险判断，并提供人工审核和飞书通知。
 
-本分支的新增功能、逐项验收和明确限制见 [九项改进实施与验收记录](docs/nine_improvements_implementation_2026-09-15.md)。Steam 采集器已实现，但本次现场网络请求未成功；不要把模拟采集测试或规则模式成绩当作真实采集/模型成绩。
+这是可运行的开发与验证项目。真实采集、模型推理、恢复和通知代码已实现；业务验收仍发现漏检、误候选、分类错误及事实遗漏，不能作为无人值守生产告警系统直接上线。飞书有模拟故障测试，历史验收没有真实外发。
 
-## 系统是怎样运行的
+## 1. 功能与架构
 
 ```text
-Steam公开评论 / 评论CSV / 可选竞品公告
-  → 清洗、语义切片、Map批次
-  → ChunkInsight / 确定性Reduce
-  → AgentMessage / asyncio.Queue
-  → TriageAgent：发现候选事件
-  → EvidenceAgent：Chroma + FTS5检索证据
-  → DecisionAgent：定级与Error-Reflection
-  → Pydantic / Error-Reflection / 硬规则
-  → Outbox / 人工复核 / 飞书 / HTTP工单Mock
+Steam 公开评论 / CSV / 公开公告
+  → 增量采集、版本冻结、去重与切片
+  → TriageAgent：逐句观察、异常分类、Map/Reduce
+  → EvidenceAgent：原文读取、历史检索与证据核验
+  → DecisionAgent：风险分级、结构校验与硬规则
+  → 人工审核 → 事务性 Outbox → 飞书 Webhook
+                    ↘ 反馈更新记忆可信状态
 ```
 
-三个 Agent 在独立的本地 Worker 进程中，但不直接调用彼此。中央 MessageBus 使用 Router Queue 和三个有界邮箱传递 Pydantic `AgentMessage`；其事件循环由 Worker 内的单例线程持有。Streamlit 和 CLI 通过带令牌的 localhost HTTP 连接 Worker，不拥有模型或队列，因此关闭网页不会停止批次。Worker 首次使用时自动启动，监听 127.0.0.1:8911；运行日志位于 `data/runtime/worker/worker.log`。升级代码后应在没有运行中任务时重启 Worker。
+- **自定义有状态工作流**：不是 LangGraph 或 AgentScope。三个 Agent 在同一个独立 Worker 进程中，由有界异步邮箱传递结构化消息；当前批次和模型推理受串行控制，不代表三个模型并行运行。
+- **运行与恢复**：Streamlit/CLI 通过令牌认证的本机 HTTP 调用 Worker。SQLite 保存工作单元、快照、检查点和调用记录，已完成的 Map 可复用。关闭网页不会停止后台任务。
+- **工具与上下文**：EvidenceAgent 可读取原文、检索记忆、检查历史事件；其他两个 Agent 没有这些工具权限。版本化 SOP、Token 预算、JSON Schema、Pydantic 和原文引用校验约束处理过程，失败后有界修复或转人工。
+- **混合检索与记忆**：BGE CPU Embedding + Chroma + SQLite FTS5，以 RRF 和时间衰减排序。原始评论、推断事件和已验证知识区分可信状态，人工反馈可确认或撤回长期记忆。
+- **持久化通知**：事务保存事件及待发送记录，本地幂等键抑制重复入队。超时或不可验证回执记为 `unknown_delivery`，不盲目重发；不承诺外部通知恰好发送一次。
 
-宏观拓扑由持久化 FSM 控制。`asyncio.Queue` 只是运输层，SQLite 中的 `runs`、`run_state_transitions`、`incident_states` 和 `outbox_events` 才是可恢复的事实来源。消息处理失败会有界重试一次，耗尽后进入死信；同一业务告警通过 Outbox 幂等键阻止重复副作用。
+主链路使用原生 Ollama 请求，`hello-agents` 依赖和旧适配器仍保留。HTTP 工单为 Mock，不是标准 A2A；没有 MCP 集成。LinUCB 是可选实验，默认固定本地深度检索；云端配置不构成实际云模型调用链路。
 
-## 工业级 Agent 控制面
+## 2. 部署条件
 
-- **FSM**：批次与事件分别有合法状态迁移，非法跳转直接拒绝。
-- **Tools**：`ToolRegistry/ToolExecutor` 统一做参数校验、Agent权限、超时、重试和审计。EvidenceAgent通过工具读取证据和检索记忆，DecisionAgent没有检索或告警工具权限。
-- **Skills**：三个 Agent 分别绑定版本化 SOP，Trace 与 ContextManifest 都记录 Skill 名称、版本和 Prompt 版本。
-- **人工复核**：`requires_human_review` 的事件不会提前发送；人工确认后才进入 Outbox。
-- **恢复**：原始规范化输入与运行配置持久化，`PipelineService.resume(batch_id)` 可重新执行 `retry_wait` 批次。
+推荐 Windows、Python 3.11、Git、Ollama。项目声明 Python >=3.10，以下命令使用 Windows PowerShell；Linux/macOS 和容器部署未做同等验收。
 
-记忆分工：
+- 默认模型 `qwen2.5:7b-instruct-q4_K_M`，上下文 4096。开发验证使用单张 8GB 显卡，实际资源需求随模型和负载变化。
+- 首次安装需访问 Python 包源；真实推理需下载 Ollama 模型和 `BAAI/bge-small-zh-v1.5`。BGE 在 CPU 运行。
+- Steam 采集需访问公开评论接口；飞书发送需访问自己的机器人 Webhook。
+- 端口：网页 8501、Worker 8911、Ollama 11434、可选工单 Mock 9999。Worker 固定监听 `127.0.0.1`。
+- 当前为本机单用户部署；网页没有公网用户鉴权，不应直接暴露到公网。
 
-- 工作记忆：本次运行的消息、候选、工具结果和上下文清单。
-- 短期情景记忆：原始评论和未确认的 Agent 事件，标记为 `unverified/inferred`。
-- 长期情景记忆：只有人工确认有效或已解决的事件才升级为 `verified`。
-- 语义记忆：通过 `save_knowledge()` 写入已知 Bug、产品知识和处理手册。
-- 程序记忆：Skill、Prompt、硬规则和工具权限保存在版本化代码中。
-- ChromaDB `PersistentClient`：分别保存评论切片、历史事件和已知知识向量。
-- SQLite：保存原始数据、FTS5关键词索引、证据映射、反馈、告警和执行轨迹。
-- 检索融合：向量结果和 FTS5 结果只按排名通过 RRF 融合，不直接混加余弦分数与 BM25 分数。
-- 检索快照：保存向量排名、关键词排名、RRF结果、过滤条件和最终进入上下文的ID。
-- Embedding：`bge-small-zh-v1.5` 构造和编码都显式指定 `device="cpu"`，不占用 Ollama 的 8GB 显存。
-
-上下文由 `ContextCompiler` 按预算编译。Triage和Decision都会保存`ContextManifest`。Triage把转义后的评论和网页放入完整的`UNTRUSTED_EVIDENCE`原子块，单个证据块只会整体纳入或排除；若Map批次超出预算，批次会明确失败而不是静默丢弃证据。清单包含调用ID、运行ID、消息ID、候选事件ID、实际系统提示词、Prompt/Skill版本、各区段Token估算、纳入/排除的证据、记忆、产品知识和Tool调用ID，以及裁剪原因。`AgentMessage → ToolCall/RetrievalSnapshot → ContextManifest → LLM Trace → AlertDecision` 使用同一个 invocation ID 串成完整审计链。长公告切片保存原文 `start_offset/end_offset/content_hash`，保证证据可反查。
-
-事件语义采用强类型枚举，不允许模型自由发明类别、功能或症状；别名会在Pydantic入模前确定性归一化，例如“付款→支付”“卡死→卡顿”。Triage结果除事件类别外，还明确保存业务影响 `impact`、情绪置信度 `sentiment_confidence` 和反讽标记 `is_sarcastic`；Reduce聚合键包含产品、事件类别、规范化功能、规范化症状和版本。Reduce后的Candidate Gate会过滤无事实、纯正向、低价值单例和不足三条的普通体验投诉，并在`TriageReduce` Trace中记录过滤原因；安全、隐私、数据丢失、明确故障和竞品事件仍可单条进入EvidenceAgent。
-
-## 1. 前置软件
-
-需要：
-
-- Python 3.10或更高版本，推荐3.11；
-- Ollama Windows版；
-- Git。
+## 3. 下载与安装
 
 ```powershell
+git clone https://github.com/317288/Signal-Guard.git
+Set-Location Signal-Guard
 python --version
-ollama --version
-git --version
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-## 2. 安装
+下文所有命令都在克隆出的项目根目录（包含 `app.py` 和 `pyproject.toml`）运行；本机旧工作区中该目录名为 `signalguard/`。升级时保留自己的 `.env`。全新目录也可执行 `Set-ExecutionPolicy -Scope Process Bypass` 后运行 `./setup.ps1`；手动命令便于逐步检查安装失败。
 
-```powershell
-Set-Location "C:\Users\31728\OneDrive\文档\舆情监控\signalguard"
-Set-ExecutionPolicy -Scope Process Bypass
-.\setup.ps1
-```
-
-首次运行生产Embedding时会下载`BAAI/bge-small-zh-v1.5`。测试使用明确配置的本地 hashing Embedding，不会偷偷把生产模型换掉。
-
-## 3. 启动本地模型
-
-```powershell
-ollama pull qwen2.5:7b-instruct-q4_K_M
-ollama run qwen2.5:7b-instruct-q4_K_M "只输出JSON：{\"status\":\"ok\"}"
-```
-
-模型文件约4.7GB。先使用4K上下文，再执行显存测试：
-
-```powershell
-.\.venv\Scripts\python.exe -m signalguard.model_benchmark
-```
-
-只有8K连续10次成功、JSON成功率不下降且峰值显存不超过约7.2GiB时才切换到8K。
-
-## 4. 启动网页
-
-```powershell
-.\run.ps1
-```
-
-打开`http://localhost:8501`：
-
-1. 初次体验可选择“只用规则回退”。
-2. 点击“直接载入120条示例数据”。
-3. 点击“开始分析”。
-4. 查看支付闪退、竞品更新和原始证据。
-5. 默认只预览飞书卡片，不会真实发送。
-
-## 5. CSV格式
-
-```csv
-id,product,source,created_at,version,rating,text,url
-r001,星河App,app_store,2026-07-27T10:00:00+08:00,6.2.1,1,升级后支付页面闪退,https://example.com/r001
-```
-
-支持的`source`：`app_store`、`support`、`social`、`announcement`、`rss`、`pasted`、`other`。
-
-## 6. 飞书告警
-
-复制`.env.example`为`.env`并填写：
+### 配置 `.env`
 
 ```dotenv
-SIGNALGUARD_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/你的地址
+SIGNALGUARD_LLM_MODE=ollama
+SIGNALGUARD_TRIAGE_MODE=facts
+SIGNALGUARD_MODEL=qwen2.5:7b-instruct-q4_K_M
+SIGNALGUARD_OLLAMA_BASE_URL=http://127.0.0.1:11434
+SIGNALGUARD_CONTEXT_WINDOW=4096
+SIGNALGUARD_EMBEDDING_MODEL=BAAI/bge-small-zh-v1.5
+SIGNALGUARD_DB_PATH=./data/runtime/signalguard.db
+SIGNALGUARD_CHROMA_PATH=./data/runtime/chroma
+SIGNALGUARD_FEISHU_WEBHOOK=
 SIGNALGUARD_ALLOW_REAL_ALERTS=false
 ```
 
-先保持`false`检查卡片预览，确认后再从页面开启真实发送。只有P0/P1会发送，失败状态会写入SQLite等待重试。
+`ollama` 要求真实模型可用；`rules` 用于流程演示；`auto` 在模型不可用时允许规则回退，不能将回退结果当模型成绩。
 
-## 7. HTTP工单 Agent Mock
+Windows 下 Chroma 非 ASCII 路径会映射到 `%LOCALAPPDATA%/SignalGuard/vectors/<路径哈希>`。如默认路径仍含中文，设置一个可写、持久、纯 ASCII 路径，例如 `SIGNALGUARD_VECTOR_ROOT=C:/SignalGuard/vectors`。原始数据以 SQLite 为准，不要复制损坏的 HNSW 索引。
 
-这个节点演示独立 Agent 的发现、结构化请求和故障隔离，不安装 A2A SDK，也不宣称完整 A2A 协议一致性。
+## 4. 第一次启动与网页操作
+
+先启动 Ollama 桌面程序；没有服务时在独立终端运行 `ollama serve`，不要重复启动已占用 11434 的服务。
+
+```powershell
+ollama pull qwen2.5:7b-instruct-q4_K_M
+ollama list
+Invoke-RestMethod http://127.0.0.1:11434/api/tags
+.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 --server.fileWatcherType none
+```
+
+打开 <http://127.0.0.1:8501>。首次分析自动启动 Worker 并加载 Embedding，可能需要等待下载。仅选规则模式也可能下载 BGE；若要跳过模型下载演示，启动前设置 `$env:SIGNALGUARD_EMBEDDING_MODEL='hashing'`。Hashing 仅用于功能验证，不代表真实语义检索；恢复真实检索时删除此环境覆盖并重启应用与 Worker。
+
+### 示例与 CSV
+
+1. 选择“固定回归：示例与CSV”。
+2. “① 产品与模型”：填写自家产品及最多两个竞品。首次可选“只用规则回退”，真实模型测试改为“只用Ollama”。
+3. “② 数据与分析”：点击“直接载入120条示例数据”，或上传 CSV 后点“读取上传CSV”，再点“开始分析”。
+4. “③ 事件与告警”：查看等级、原始引用、核验结果、卡片预览及完整调用级审计链。
+5. “④ 反馈与RL”：记录有效、误报、重复或已解决等反馈。默认固定深度检索，不需要启用 RL 实验。
+6. “⑤ 评估与边界”：规则回归与真实 Qwen 测试分开执行、分开解读。
+
+### 真实 Wallpaper Engine 监控
+
+1. 选择“真实监控：Wallpaper Engine”。当前网页固定产品与 App ID `431960`，使用 Ollama。
+2. 在“② 数据与分析”点击“立即执行一轮监控”，采集中英文评论，处理本轮全部冻结待办，汇总 24 小时窗口。
+3. 查看采集、待办、Map 完成量和缓存进度。每 20 条是进度分组，不是最多分析 20 条；首轮可能较慢。
+4. 重开网页可点“读取最近一次真实监控结果（含定时任务）”，读取保存结果不会重复调用模型。
+
+各入口的数据目录独立：
+
+| 入口 | 相对项目根目录的 SQLite 路径 |
+| --- | --- |
+| 网页示例/CSV | `data/runtime/regression-ui/signalguard.db` |
+| 网页 Wallpaper / 对应定时任务 | `data/runtime/steam-wallpaper-schinese-clean/signalguard.db` |
+| CLI 默认 | `.env` 中的 `SIGNALGUARD_DB_PATH` |
+
+网页覆盖数据库路径，以页面模型、Webhook 和发送开关为准；`.env` 填了 Webhook 不代表网页已开启发送。
+
+## 5. CSV 与其他 Steam 产品
+
+CSV 使用 UTF-8，包含以下全部表头，时间推荐 ISO 8601 并带时区：
+
+```csv
+id,product,source,created_at,version,rating,text,url
+r001,星河App,app_store,2026-09-28T10:00:00+08:00,6.2.1,1,升级后支付页面闪退,https://example.com/r001
+```
+
+`source`：`app_store`、`support`、`social`、`announcement`、`rss`、`pasted`、`other`。产品名应与选择的自家产品或竞品一致。真实监控按时间窗口筛选，不要把过期样例当当前事故。
+
+```powershell
+# CSV：使用 .env；可加 --rules-only
+.\.venv\Scripts\python.exe -m signalguard.cli --csv ./reviews.csv --own-product 星河App
+
+# 与网页 Wallpaper 共享数据；其他产品替换 ID、名称、数据目录
+.\.venv\Scripts\python.exe -m signalguard.steam_collector `
+  --app-id 431960 --product "Wallpaper Engine" `
+  --db-path ./data/runtime/steam-wallpaper-schinese-clean/signalguard.db `
+  --chroma-path ./data/runtime/steam-wallpaper-schinese-clean/chroma `
+  --llm-mode ollama --group-size 20
+```
+
+Steam 命令加 `--collect-only` 可仅采集。该命令强制关闭真实告警，不能只修改 `.env` 让定时采集外发。新产品默认使用通用规则，专属配置见 `src/signalguard/profiles/`。
+
+## 6. 飞书与人工审核
+
+1. 在自己的飞书群配置自定义机器人，取得 Webhook，按机器人的设置允许当前发送方式。
+2. 在网页填写 Webhook，保持“允许真实发送飞书告警”关闭，先检查分析结果和卡片预览。
+3. 确认接收群和内容后开启发送。只有符合告警条件的 P0/P1 才发送；需要人工审核的事件必须先确认。
+4. 在反馈页更新判断；反馈历史和记忆可信状态持久保存，误报/重复不会升级为已验证知识。
+
+明确失败可有界重试，单次发送流程最多三次尝试。超时、无效回执或发送中进程退出可产生 `unknown_delivery`，先人工检查飞书是否收到，不直接重发。Outbox 幂等属于本地控制，不保证远端恰好一次送达。
+
+不要上传 `.env`、数据库、Worker token 或运行日志。历史验收禁用了真实外发，代码支持发送不代表已验证实际送达率。
+
+## 7. 每 12 小时运行（Windows）
+
+先手动成功运行一轮，再注册任务：
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\scripts\install_steam_schedule.ps1 -AppId 431960 -Product "Wallpaper Engine"
+Get-ScheduledTaskInfo -TaskName SignalGuard-Steam-431960
+```
+
+新任务约两分钟后首次启动，每 12 小时重复；同任务不并发，最长四小时。已存在任务只更新执行动作，保留触发器、账户和电源条件。依赖当前用户登录、机器开机及 Ollama 可用，默认电源设置可能限制电池运行，不是全天候服务器部署。
+
+```powershell
+# 暂停任务，恢复用 Enable-ScheduledTask
+Disable-ScheduledTask -TaskName SignalGuard-Steam-431960
+```
+
+关闭网页不会取消计划任务或停止 Worker。
+
+## 8. 维护、备份与故障排查
+
+- **日志**：`data/runtime/worker/worker.log`；启动失败先检查该日志与 8911 端口。
+- **备份**：暂停定时任务，等任务结束并停止 Worker，备份对应数据目录（含存在的 SQLite WAL/SHM 文件）、`.env` 和实际向量目录。不要在写入时仅复制主 `.db`。
+- **升级**：暂停任务、等待完成、关闭 Streamlit 和 Worker；执行 `git pull --ff-only`、`pip install -e ".[dev]"`，再启动。代码或配置变化可能触发恢复兼容性检查，不强制续跑不兼容快照。
+- **停止 Worker**：无运行任务时可核实以下 PID 后停止，下次访问会自动启动。关闭网页本身不停止它。
+
+```powershell
+$workerToken = Get-Content ./data/runtime/worker/token -Raw
+$workerInfo = Invoke-RestMethod http://127.0.0.1:8911/health -Headers @{Authorization="Bearer $workerToken"}
+if ($workerInfo.service -ne 'SignalGuard-v2') { throw 'Unexpected service' }
+Get-Process -Id $workerInfo.pid
+# 确认没有分析或发送任务后执行
+Stop-Process -Id $workerInfo.pid
+```
+
+| 现象 | 排查 |
+| --- | --- |
+| Ollama 不可用 | 检查 `/api/tags`、`ollama list`、模型名和 11434；严格模式失败不能用规则结果冒充 |
+| 首次分析慢 | 检查 BGE 下载、Worker 日志；模型串行推理，首轮不保证秒级完成 |
+| HNSW loading error | 先备份，使用纯 ASCII 向量路径，检查另一进程占用；停止所有使用者后隔离损坏索引，让空索引从 SQLite 重建 |
+| 上下文超预算 | 保持默认 4096，检查输入切片和日志；系统会明确拒绝过量输入，不承诺无限长度 |
+| 窗口未完整覆盖 | 检查采集错误和待办，保留人工审核，不将部分评论当完整统计 |
+| 飞书未收到 | 检查等级、审批、页面发送开关、Webhook 和 Outbox 状态；Steam CLI 默认不发送 |
+| 看不到之前数据 | 对照第 4 节目录；网页真实、回归与 CLI 默认数据库互相独立 |
+
+## 9. 测试、结果与边界
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe -m signalguard.evaluation
+# 可选评估，先阅读模块并确保真实模型可用
+.\.venv\Scripts\python.exe -m signalguard.industrial_evaluation
+```
+
+回归测试使用隔离数据，不等同于模型业务验收。模型评测消耗本地推理时间。`scripts/` 中部分脚本服务于固定日期验收，依赖对应数据或本地运行产物，不是通用部署入口。
+
+历史记录：2026-09-24 工程回归 287 项通过；2026-09-23 隔离验收包含 120 条真实评论和 50 条合成样例：
+
+| 指标 | 结果 |
+| --- | --- |
+| 真实明确异常召回 | 12/14，85.71% |
+| 真实无事件评论误候选 | 5/81，6.17% |
+| 真实检出样例事实完整性 | 11/12，91.67% |
+| 合成异常召回 | 49/50，98% |
+| 合成检出样例事实完整性 | 30/49，61.22% |
+
+这些是候选提取指标，不是告警准确率。事实完整性由助手对照批准答案核对，非独立评审；真实组分层抽样，不代表线上自然分布。业务验收未通过，工程测试不能替代语义质量评估。20 条重复批处理分诊调用由 29 降为 0，其他 Agent 仍可能调用模型。
+
+详见 [真实验收报告](docs/blind_acceptance_report_2026-09-23.md)、[逐例审计](docs/blind_acceptance_case_audit_2026-09-23.md)、[检索修复](docs/memory_owner_fix_2026-09-24.md)。报告引用的部分本地运行日志不随代码分发。
+
+## 10. 可选 HTTP 工单 Mock
 
 ```powershell
 .\run_ticket_agent.ps1
-```
-
-验证：
-
-```powershell
+# 在另一终端验证
 Invoke-RestMethod http://127.0.0.1:9999/health
 Invoke-RestMethod http://127.0.0.1:9999/.well-known/agent-card.json
 ```
 
-网页中点击“通过HTTP Agent创建Mock工单”。关闭工单节点不会影响主分析和飞书告警。
+网页可调用“通过HTTP Agent创建Mock工单”。这是内存保存工单的本机 HTTP 演示服务，重启丢失，不是实际工单平台或标准 A2A。
 
-## 8. Error-Reflection
+## 11. 代码导航
 
-DecisionAgent输出不符合Pydantic Schema时：
+| 路径（Python 模块位于 `src/signalguard/`） | 职责 |
+| --- | --- |
+| `app.py` | Streamlit 界面 |
+| `worker.py`、`worker_client.py`、`service.py` | 本机 RPC、后台服务和事件循环 |
+| `durable_pipeline.py`、`durability.py`、`fsm.py` | 工作单元、检查点、恢复和状态迁移 |
+| `agents.py`、`fact_triage.py`、`conflict_ledger.py` | 三 Agent、事实提取和证据核验 |
+| `message_bus.py`、`tools.py`、`skills.py` | 邮箱、权限工具和版本化 SOP |
+| `compiled_context.py`、`runtime_v2.py` | 上下文预算、原生 Ollama 与校验重试 |
+| `memory.py`、`chroma_index.py` | SQLite、FTS5、向量索引与混合检索 |
+| `steam_collector.py`、`ingestion.py`、`monitoring.py` | 采集、冻结、切片与窗口进度 |
+| `alerts.py`、`ticket_agent.py` | 飞书 Outbox 与工单 Mock |
+| `tests/`、`docs/`、`scripts/` | 测试、历史验收记录和辅助脚本 |
 
-1. 捕获校验错误和截断后的Traceback；
-2. 把Schema、错误和上次输出作为不可信数据加入修复提示；
-3. 最多重写3次，总调用不超过4次；
-4. 仍失败则写入死信队列并转人工；
-5. 任何重写都不能增加新的证据ID。
-
-## 9. 检索路由
-
-默认使用固定`local_deep`策略：8条本地记忆，不调用云端。LinUCB保留为页面中的实验开关，不属于主流程验收条件；时间紧时完全可以不展示它。
-
-## 10. 测试与评估
-
-```powershell
-.\.venv\Scripts\python.exe -m pytest
-.\.venv\Scripts\python.exe -m signalguard.evaluation
-```
-
-黄金集固定20条，覆盖支付/登录故障、竞品功能/发布/价格变化、反讽、中英文混合、错别字、重复事件、证据冲突、安全、隐私、提示注入、正向评论和模糊输入。规则模式用于快速工程回归；网页还提供“完整Qwen黄金20”入口，让同一套案例真正经过三个Agent和本地模型。两种结果会明确标注模式，规则成绩不会被表述为Qwen成绩。
-
-黄金集严格同时检查事件发现、事件类别、影响类型、情绪、反讽、证据冲突、严重度、是否告警和证据ID合法性，并分别输出TriageAgent、EvidenceAgent和DecisionAgent指标。评估结果可持久化到 `data/runtime/evaluations`，保存Git提交号、模型、上下文窗口、Embedding、Prompt/Skill版本、随机种子、耗时和各案例明细。
-
-工业评估：
-
-```powershell
-.\.venv\Scripts\python.exe -m signalguard.industrial_evaluation
-```
-
-该命令分别输出：
-
-- Triage/Evidence/Decision 首次结构合法率、反思恢复率、fallback率、失败率、耗时和Token估算；
-- Chroma、FTS5 与 RRF 的 Recall@5、MRR 和检索明细；
-- Tool 合法调用、越权拦截、坏参数拦截与审计记录；
-- Qwen 对明确故障、反讽、Prompt Injection、竞品更新、中英混合、错别字、安全、隐私、正向样本、证据冲突和90%噪声的真实边界结果；
-- 参数化 Boundary Matrix 可组合1K～8K上下文窗口与0%～90%噪声，定位模型开始退化的位置。
-
-模型 `fallback` 与传输失败不会计入 LLM 成功率。完整模型边界评估会串行调用本地 Qwen，建议确认 Ollama 在线后单独运行。
-
-网页的事件详情中可展开“完整调用级审计链”，直接查看本次事件对应的消息、Tool调用、检索快照、上下文清单、模型Trace和最终决策，不需要手工拼接多张数据库表。
-
-## 11. 定时执行
-
-```powershell
-.\.venv\Scripts\python.exe -m signalguard.cli `
-  --csv C:\你的数据\reviews.csv `
-  --own-product 星河App `
-  --competitor 远航App `
-  --competitor 光速App
-```
-
-验证后可交给Windows任务计划程序每6小时执行。第一周不实现登录态爬虫或绕过反爬。
-
-## 目录
-
-- `app.py`：Streamlit页面。
-- `src/signalguard/service.py`：跨Streamlit重跑的单例后台线程。
-- `src/signalguard/message_bus.py`：Queue Router、Agent邮箱和死信队列。
-- `src/signalguard/pipeline.py`：异步Agent编排。
-- `src/signalguard/fsm.py`：批次/事件FSM及合法迁移。
-- `src/signalguard/tools.py`：Tool注册、最小权限、超时重试和审计。
-- `src/signalguard/skills.py`：三个Agent的版本化Skill SOP。
-- `src/signalguard/chroma_index.py`：CPU Embedding和Chroma持久化。
-- `src/signalguard/memory.py`：SQLite、FTS5和RRF检索。
-- `src/signalguard/context.py`：上下文预算、证据隔离和ContextManifest。
-- `src/signalguard/llm_runtime.py`：HelloAgents、Ollama和Error-Reflection。
-- `src/signalguard/industrial_evaluation.py`：模型、Agent、检索和工具评估。
-- `src/signalguard/ticket_agent.py`：独立FastAPI工单Mock。
-- `tests/`：单元与集成测试。
+当前不提供已经验收的 Docker 镜像、分布式集群或公网多用户部署方案。

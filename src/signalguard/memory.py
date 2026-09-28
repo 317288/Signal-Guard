@@ -59,9 +59,17 @@ class MemoryStore:
         self.fts_available = True
         self._create_schema()
         self.connection.execute("PRAGMA journal_mode=WAL")
-        self.embedder = CPUEmbedder(embedding_model)
-        self.chroma = ChromaIndex(chroma_path, self.embedder)
-        self._rehydrate_vector_index()
+        try:
+            self.embedder = CPUEmbedder(embedding_model)
+            self.chroma = ChromaIndex(chroma_path, self.embedder)
+            self._rehydrate_vector_index()
+        except BaseException:
+            try:
+                if hasattr(self, 'chroma'):
+                    self.chroma.close()
+            finally:
+                self.connection.close()
+            raise
 
     def close(self) -> None:
         with self._lock:
@@ -1256,16 +1264,21 @@ class MemoryStore:
         trace_id: str = "",
         batch_id: str = "",
     ) -> list[MemoryHit]:
+        from .execution import check_cancelled, ExecutionExpired
+        check_cancelled()
         search_limit = max(20, top_k * 4)
         vector_error = ""
         try:
             vector_ids = self.chroma.search(query, product, search_limit)
+        except ExecutionExpired:
+            raise
         except Exception as exc:
             # Chroma/HNSW may be briefly unavailable during a Windows file or
             # segment transition. Keyword retrieval remains an independent,
             # auditable fallback instead of failing the whole Agent pipeline.
             vector_ids = []
             vector_error = f"{type(exc).__name__}: {exc}"[:1000]
+        check_cancelled()
         keyword_ids = self._keyword_ranks(query, product, search_limit)
         vector_ranks = {
             identifier: rank for rank, identifier in enumerate(vector_ids, 1)
@@ -1341,6 +1354,7 @@ class MemoryStore:
             )
         fused = sorted(hits, key=lambda item: item.score, reverse=True)
         selected = fused[:top_k]
+        check_cancelled()
         self.save_retrieval_snapshot(
             RetrievalSnapshot(
                 snapshot_id=f"retrieval-{uuid4().hex[:16]}",

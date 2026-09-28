@@ -27,12 +27,13 @@ class PipelineService:
         self.ready = threading.Event()
         self.pipeline: SignalGuardPipeline | None = None
         self.startup_error: BaseException | None = None
+        self._shutdown_future = None
         self.thread.start()
         if not self.ready.wait(timeout=120):
             raise TimeoutError("SignalGuard background event loop did not start")
         if self.startup_error:
             raise RuntimeError(
-                "SignalGuard background service failed"
+                f"SignalGuard background service failed: {type(self.startup_error).__name__}: {self.startup_error}"
             ) from self.startup_error
 
     def _thread_main(self) -> None:
@@ -196,13 +197,20 @@ class PipelineService:
                     self.loop.call_soon_threadsafe(self.recovery.cancel)
                 if self.sampler:
                     self.sampler.close()
-                asyncio.run_coroutine_threadsafe(
-                    self.pipeline.shutdown(), self.loop
-                ).result(timeout=30)
-            finally:
-                self.loop.call_soon_threadsafe(self.loop.stop)
-                self.thread.join(timeout=30)
-                self.owner.close()
+                if self._shutdown_future is None:
+                    self._shutdown_future = asyncio.run_coroutine_threadsafe(
+                        self.pipeline.shutdown(), self.loop
+                    )
+                self._shutdown_future.result(timeout=30)
+            except TimeoutError as exc:
+                # Native local retrieval may still be using SQLite/Chroma.
+                # Never release ownership or start a replacement while it drains.
+                raise RuntimeError("Background work is still draining; database ownership retained") from exc
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=30)
+            if self.thread.is_alive():
+                raise RuntimeError("Background thread is still stopping; database ownership retained")
+            self.owner.close()
 
 
 @dataclass

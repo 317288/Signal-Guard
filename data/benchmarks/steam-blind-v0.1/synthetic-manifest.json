@@ -1,0 +1,10 @@
+{
+  "synthetic": true,
+  "count": 50,
+  "status": "DRAFT_AWAITING_USER_REVIEW",
+  "source": "assistant-authored; no Steam source records",
+  "synthetic_inputs_sha256": "fcce45aac27ed6f9297f638c93d7ff6df0291400b2976ed5cd0b8dc9ac0ff3cc",
+  "input_hash_format": "SHA256 UTF-8 JSON with LF newlines",
+  "model_evaluation_run": false,
+  "scoring": "Separate from real120. Positive-only challenge; no specificity/production precision claims."
+}

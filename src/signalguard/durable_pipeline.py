@@ -644,7 +644,7 @@ class SignalGuardPipeline(BasePipeline):
         # Crash after saving the report but before committing inbox completion.
         for row in self.journal.db.execute(
             "SELECT m.run_id FROM monitor_rounds m JOIN run_snapshots r ON m.run_id=r.run_id "
-            "WHERE m.state!='completed' AND r.report_json IS NOT NULL").fetchall():
+            "WHERE m.state NOT IN ('completed','cancelled') AND r.report_json IS NOT NULL").fetchall():
             finish_round(self.journal, row['run_id'])
         rows = self.journal.db.execute(
             "SELECT run_id FROM run_snapshots WHERE report_json IS NULL AND recovery_status NOT IN ('cancelled','permanent_failure','blocked_version') ORDER BY created_at"
@@ -686,7 +686,7 @@ class SignalGuardPipeline(BasePipeline):
         # Crash between freezing a cohort and creating its pipeline snapshot.
         for row in self.journal.db.execute(
             "SELECT m.request_json FROM monitor_rounds m LEFT JOIN run_snapshots r ON m.run_id=r.run_id "
-            "WHERE m.state!='completed' AND r.run_id IS NULL").fetchall():
+            "WHERE m.state NOT IN ('completed','cancelled') AND r.run_id IS NULL").fetchall():
             request = json.loads(row[0])
             try:
                 await run_round(self, request['app_id'], request['product'], request['group_size'])

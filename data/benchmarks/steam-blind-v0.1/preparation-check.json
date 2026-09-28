@@ -1,0 +1,23 @@
+{
+  "status": "DRAFT_AWAITING_USER_REVIEW",
+  "count": 170,
+  "real_count": 120,
+  "synthetic_count": 50,
+  "real_labels": {
+    "anomaly": 14,
+    "none": 81,
+    "review": 15,
+    "lead": 10
+  },
+  "synthetic_labels": {
+    "anomaly": 50
+  },
+  "packet_sha256": "0af85fda09f2b7c15a3201b3740ab01771a1da4daedc26bee1a465afe59cf120",
+  "synthetic_inputs_sha256": "fcce45aac27ed6f9297f638c93d7ff6df0291400b2976ed5cd0b8dc9ac0ff3cc",
+  "inputs_sha256": "75f15dd459e4be872940a06e05bd0ae0a680dd34c56d2492424cbe75850d702d",
+  "labels_proposed_sha256": "223fb328f1d4ca1a9c9795ee61d7420459b422e4d3f4efa50a06583018eb7a0d",
+  "synthetic_labels_proposed_sha256": "047fb234c541424877d177e0a4413abbac82badcfb11786f89cdd905c7ef86eb",
+  "all_real_original_texts_verified": true,
+  "synthetic_marked_separately": true,
+  "no_model_evaluation": true
+}

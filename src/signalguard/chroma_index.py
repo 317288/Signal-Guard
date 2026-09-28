@@ -4,11 +4,50 @@ from __future__ import annotations
 
 import hashlib
 import re
+import os
+import threading
+from functools import wraps
 from pathlib import Path
 
 import numpy as np
 
 from .models import AlertDecision, SemanticChunk
+from .durability import RuntimeLock
+
+
+def vector_storage_path(requested: Path) -> Path:
+    """Windows HNSW persistence cannot reliably reopen non-ASCII paths.
+
+    Only derived vectors move; SQLite is still the source of truth. Do not copy
+    old HNSW files: MemoryStore rehydrates an empty destination from SQLite.
+    """
+    requested = requested.resolve()
+    if os.name != 'nt' or str(requested).isascii():
+        return requested
+    configured = os.getenv('SIGNALGUARD_VECTOR_ROOT')
+    local_app_data = os.getenv('LOCALAPPDATA')
+    if not configured and not local_app_data:
+        raise RuntimeError('Set SIGNALGUARD_VECTOR_ROOT to a persistent ASCII-only directory')
+    root = Path(configured) if configured else Path(local_app_data) / 'SignalGuard' / 'vectors'
+    root = root.resolve()
+    if not str(root).isascii():
+        raise RuntimeError('SIGNALGUARD_VECTOR_ROOT must use an ASCII-only path on Windows')
+    key = hashlib.sha256(os.path.normcase(str(requested)).encode('utf-8')).hexdigest()[:20]
+    return root / key
+
+
+def _owned_operation(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        if os.getpid() != self._owner_pid:
+            raise RuntimeError('Chroma client must only be used by its owning process')
+        with self._operation_lock:
+            if self._closed:
+                if method.__name__ == 'close':
+                    return
+                raise RuntimeError('Chroma index is closed')
+            return method(self, *args, **kwargs)
+    return guarded
 
 
 def _tokens(text: str) -> list[str]:
@@ -77,10 +116,27 @@ class ChromaIndex:
     def __init__(self, path: Path, embedder: CPUEmbedder):
         import chromadb
 
-        self.path = path.resolve()
+        self.requested_path = path.resolve()
+        path = vector_storage_path(path)
+        self.path = path
+        self._owner_pid = os.getpid()
+        self._operation_lock = threading.RLock()
+        self._closed = False
         path.mkdir(parents=True, exist_ok=True)
         self.embedder = embedder
-        self.client = chromadb.PersistentClient(path=str(path))
+        self._path_owner = RuntimeLock(path / 'signalguard-index.owner.lock').acquire()
+        try:
+            self.client = chromadb.PersistentClient(path=str(path))
+            self._open_collections(embedder)
+        except BaseException:
+            try:
+                if hasattr(self, 'client'):
+                    self.client.close()
+            finally:
+                self._path_owner.close()
+            raise
+
+    def _open_collections(self, embedder):
         identity = f"{embedder.model_name}|{embedder.dimension}"
         self.namespace = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
         metadata = {
@@ -101,16 +157,21 @@ class ChromaIndex:
             f"known_bugs_{self.namespace}", metadata=metadata
         )
 
+    @_owned_operation
     def is_empty(self) -> bool:
         return not any(
             collection.count()
             for collection in (self.raw, self.incidents, self.known_bugs)
         )
 
+    @_owned_operation
     def close(self) -> None:
         """Chroma 1.x must be closed explicitly on Windows to release HNSW files."""
         self.client.close()
+        self._closed = True
+        self._path_owner.close()
 
+    @_owned_operation
     def upsert_chunks(self, chunks: list[SemanticChunk]) -> None:
         if not chunks:
             return
@@ -129,6 +190,7 @@ class ChromaIndex:
             ],
         )
 
+    @_owned_operation
     def upsert_incident(self, decision: AlertDecision, summary: str) -> None:
         identifier = f"incident:{decision.decision_id}"
         self.incidents.upsert(
@@ -144,6 +206,7 @@ class ChromaIndex:
             ],
         )
 
+    @_owned_operation
     def upsert_knowledge(
         self, knowledge_id: str, product: str, text: str, knowledge_type: str
     ) -> None:
@@ -161,10 +224,14 @@ class ChromaIndex:
             ],
         )
 
+    @_owned_operation
     def search(self, query: str, product: str, top_k: int) -> list[str]:
+        from .execution import check_cancelled
+        check_cancelled()
         vector = self.embedder.encode([query])[0]
         ranked: list[tuple[str, float]] = []
         for collection in (self.raw, self.incidents, self.known_bugs):
+            check_cancelled()
             if collection.count() == 0:
                 continue
             result = collection.query(
